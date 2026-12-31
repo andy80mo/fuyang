@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import random
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -45,6 +46,33 @@ VIRUS_HASH = hashlib.sha256(VIRUS_NAME.encode()).hexdigest()[:8]
 REAL_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hosts")
 UNIT_FILE = "viral_unit.json"   # 落地副本本体(病毒单元)
 ACK_FILE  = "ack.json"          # 宿主回执(副本自证:真收到、真跑过)
+
+# ---- 跨机传输(ssh):宿主可以在远端机器上,文件操作经 ssh 落盘 ----
+# FUYANG_SSH 可替换 ssh 命令(测试用桩);探不出来就诚实拒绝绑定,不假装。
+_SSH_PROBE_CACHE = {}
+
+def ssh_base() -> list:
+    """ssh 调用前缀:环境变量 FUYANG_SSH 可替换(取证用桩),缺省真 ssh"""
+    parts = os.environ.get("FUYANG_SSH", "ssh").split()
+    if parts and parts[-1].endswith(".py"):
+        parts = [sys.executable] + parts
+    return parts
+
+def ssh_available() -> bool:
+    """探 ssh 在不在。探不出来 = False(诚实),不抛异常不假装"""
+    key = " ".join(ssh_base())
+    if key not in _SSH_PROBE_CACHE:
+        try:
+            r = subprocess.run(ssh_base() + ["-V"],
+                               capture_output=True, timeout=10)
+            _SSH_PROBE_CACHE[key] = (r.returncode == 0)
+        except (OSError, subprocess.TimeoutExpired):
+            _SSH_PROBE_CACHE[key] = False
+    return _SSH_PROBE_CACHE[key]
+
+def shq(s: str) -> str:
+    """POSIX 单引号包裹(防路径里空格/特殊字符被壳吃掉)"""
+    return "'" + s.replace("'", "'\\''") + "'"
 
 # ---- 伪装层(原理③):宿主看到的是伪装版,指挥端看到的是真相 ----
 # 两层可见性:对外伪装(混入正常流量),对内诚实(审计全真)
@@ -98,6 +126,7 @@ class Device:
     breaker: bool = False      # 熔断:停止互救,等人工/C2
     beacon_phase: int = -1     # beacon 相位(时机抖动伪装,懒初始化)
     real: str = ""             # 真实宿主目录(空=纯模拟,非空=落地写真文件)
+    host_spec: str = ""        # 跨机宿主 user@host(空=本地目录;非空=d.real 是远端路径,经 ssh 传输)
     pending_ack: bool = False  # 真副本已落地但宿主回执未到(C2 不当成已确认)
 
 @dataclass
@@ -334,38 +363,148 @@ class Fuyang:
         self.real_root = ""
         self.c2.log(self.tick, f"真实解绑: {n} 台设备回到纯模拟(磁盘文件保留)")
 
-    @staticmethod
-    def _real_unit_exists(d: "Device") -> bool:
-        return bool(d.real) and os.path.exists(os.path.join(d.real, UNIT_FILE))
+    def _real_unit_exists(self, d: "Device") -> bool:
+        return bool(d.real) and self._disk_exists(d, UNIT_FILE)
+
+    # ---- 磁盘抽象:本地目录与跨机 ssh 走同一套口子,上层不感知差异 ----
+    def _remote_path(self, d: "Device", fname: str) -> str:
+        return d.real.rstrip("/") + "/" + fname
+
+    def _ssh(self, d: "Device", remote_cmd: str, stdin_text: str = ""):
+        """跨机传输:经 ssh 在宿主上执行一条 POSIX 命令。
+        诚实失效:ssh 不通/命令非零/超时 → (False, 原因),不假装成功。"""
+        # stdin 给字节、stdout 收字节:Windows 文本通道会把 \n 折成 \r\n,JSON 会碎;
+        # 字节通道保真 —— 真 ssh 的管道本来就是字节透传。
+        base = ssh_base() + ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                             d.host_spec, remote_cmd]
+        try:
+            r = subprocess.run(base, input=stdin_text.encode("utf-8"),
+                               capture_output=True, timeout=20)
+            if r.returncode == 0:
+                return True, r.stdout.decode("utf-8", "replace")
+            detail = (r.stderr.decode("utf-8", "replace")
+                      or r.stdout.decode("utf-8", "replace")).strip()
+            if detail:
+                return False, detail.splitlines()[-1]
+            return False, f"rc={r.returncode}"
+        except subprocess.TimeoutExpired:
+            return False, "ssh 超时(20s)"
+        except OSError as e:
+            return False, type(e).__name__
+
+    def _disk_exists(self, d: "Device", fname: str) -> bool:
+        if not d.host_spec:
+            return os.path.exists(os.path.join(d.real, fname))
+        ok, _ = self._ssh(d, "test -f " + shq(self._remote_path(d, fname)))
+        return ok
+
+    def _disk_write(self, d: "Device", fname: str, text: str):
+        """写文件(跨机时顺带 mkdir -p)。返回 (ok, 失败原因)。"""
+        if not d.host_spec:
+            p = os.path.join(d.real, fname)
+            tmp = p + f".tmp{os.getpid()}"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(text)
+                os.replace(tmp, p)
+                return True, ""
+            except OSError as e:
+                return False, type(e).__name__
+        p = self._remote_path(d, fname)
+        return self._ssh(d, "mkdir -p " + shq(os.path.dirname(p)) +
+                         " && cat > " + shq(p), stdin_text=text)
+
+    def _disk_remove(self, d: "Device", *fnames):
+        """删文件(只删存在的;不存在不算失败)。返回 (ok, 卡住描述)。"""
+        if not d.host_spec:
+            stuck = ""
+            for fn in fnames:
+                p = os.path.join(d.real, fn)
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except OSError as e:
+                    stuck = f"{fn} 删不掉({type(e).__name__})"
+            return (not stuck), stuck
+        present = [f for f in fnames if self._disk_exists(d, f)]
+        if not present:
+            return True, ""
+        ok, err = self._ssh(d, "rm -f " + " ".join(
+            shq(self._remote_path(d, f)) for f in present))
+        return ok, ("" if ok else err)
+
+    def _disk_read(self, d: "Device", fname: str):
+        """读文件。返回 (ok, 文本)。"""
+        if not d.host_spec:
+            try:
+                with open(os.path.join(d.real, fname), encoding="utf-8") as f:
+                    return True, f.read()
+            except (OSError, ValueError) as e:
+                return False, type(e).__name__
+        ok, dtext = self._ssh(d, "cat " + shq(self._remote_path(d, fname)))
+        return ok, ("" if not ok else dtext)
+
+    # ---- 跨机绑定/解绑 ----
+    def bind_ssh(self, name: str, spec: str, rdir: str) -> bool:
+        """跨机绑定:把设备绑到远端宿主(ssh)上的一个目录。
+        三连探:ssh 在不在 → 能不能建目录 → 能不能写(.probe)。
+        任一环失败 → 回滚原绑定状态 + 诚实记审计,不假装绑上。"""
+        d = self.devices.get(name)
+        if d is None:
+            self.c2.log(self.tick, f"指令拒绝: 绑定对象 {name} 不在拓扑里")
+            return False
+        if not ssh_available():
+            self.c2.log(self.tick,
+                        f"绑定失败: {name} → {spec} 探不出 ssh"
+                        f"({os.environ.get('FUYANG_SSH', 'ssh')}),保持原状")
+            return False
+        old = (d.host_spec, d.real)
+        d.host_spec, d.real = spec, (rdir.rstrip("/") or "/")
+        ok, err = self._disk_write(d, ".probe", "x")
+        if ok:
+            self._disk_remove(d, ".probe")
+            self.c2.log(self.tick,
+                        f"跨机绑定: {name} → {spec}:{d.real}(落地将真写远端文件)")
+            return True
+        d.host_spec, d.real = old
+        self.c2.log(self.tick,
+                    f"绑定失败: {name} → {spec}:{rdir} 写不进({err}),保持原状")
+        return False
+
+    def unbind_ssh(self, name: str) -> bool:
+        """跨机解绑:清绑定标志回纯模拟(远端文件保留,不替用户删数据)"""
+        d = self.devices.get(name)
+        if d is None or not d.host_spec:
+            self.c2.log(self.tick, f"指令拒绝: {name} 没有跨机绑定可解")
+            return False
+        d.host_spec, d.real, d.pending_ack = "", "", False
+        self.c2.log(self.tick, f"跨机解绑: {name} 回到纯模拟(远端文件保留)")
+        return True
 
     def real_land(self, d: "Device", src: str, via: str) -> bool:
-        """真实落地:向宿主目录原子写 viral_unit.json(病毒单元本体)。
-        诚实失效模式:写不进(只读/磁盘满/被占用)→ 返回 False,调用方不得改状态,
-        状态就不会假装「已落地」。"""
+        """真实落地:向宿主(本地目录或跨机 ssh)原子写 viral_unit.json。
+        诚实失效模式:写不进(只读/磁盘满/被占用/ssh 不通)→ 返回 False,
+        调用方不得改状态,状态就不会假装「已落地」。"""
         if not d.real:
             return True                                     # 未绑定真实宿主 = 纯模拟
         doc = {
             "virus": VIRUS_NAME, "hash": VIRUS_HASH,
-            "device": d.name, "host": d.real,
+            "device": d.name, "host": d.real, "spec": d.host_spec,
             "landed_at": self.tick, "from": src, "via": via,
             "payload": self.unit.payload, "ttl_left": d.ttl_left,
         }
-        path = os.path.join(d.real, UNIT_FILE)
-        try:
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(doc, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, path)
-            ack = os.path.join(d.real, ACK_FILE)
-            if os.path.exists(ack):
-                os.remove(ack)                             # 重新落地:旧回执作废
-        except OSError as e:
+        ok, err = self._disk_write(d, UNIT_FILE,
+                                   json.dumps(doc, ensure_ascii=False, indent=1))
+        if not ok:
             self.c2.log(self.tick,
-                        f"落地失败: {d.name} 真实目录写不进({type(e).__name__}) → 本次不落地")
+                        f"落地失败: {d.name} 宿主写不进({err}) → 本次不落地")
             return False
+        if self._disk_exists(d, ACK_FILE):
+            self._disk_remove(d, ACK_FILE)                 # 重新落地:旧回执作废
         d.pending_ack = True
         d.copy_hash = VIRUS_HASH              # 副本落地 → 哈希记账跟着落(不变量⑤)
-        self.c2.log(self.tick, f"真实落地: {d.name} → {path}(来自 {src}/{via})")
+        where = f"{d.host_spec}:{d.real}" if d.host_spec else d.real
+        self.c2.log(self.tick, f"真实落地: {d.name} → {where}(来自 {src}/{via})")
         return True
 
     def real_unland(self, d: "Device", reason: str):
@@ -378,14 +517,8 @@ class Fuyang:
             d.copy_hash = ""
             return True
         stuck = ""
-        for fn in (UNIT_FILE, ACK_FILE):
-            p = os.path.join(d.real, fn)
-            try:
-                if os.path.exists(p):
-                    os.remove(p)
-            except OSError as e:
-                stuck = f"{fn} 删不掉({type(e).__name__})"
-        if stuck:
+        ok_rm, stuck = self._disk_remove(d, UNIT_FILE, ACK_FILE)
+        if not ok_rm:
             self.c2.log(self.tick, f"卸载失败: {d.name} {stuck} → 磁盘与状态将漂移")
             return False
         d.pending_ack = False
@@ -406,17 +539,14 @@ class Fuyang:
         if not self._real_unit_exists(d):
             self.c2.log(self.tick, f"请求拒绝: {name} 磁盘上无副本,回执无据可凭")
             return False
-        doc = {"device": d.name, "host": d.real, "hash": VIRUS_HASH,
+        doc = {"device": d.name, "host": d.real, "spec": d.host_spec,
+               "hash": VIRUS_HASH,
                "acked_at": self.tick, "state": d.state,
                "note": note or "副本已就位,等待授权"}
-        path = os.path.join(d.real, ACK_FILE)
-        try:
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(doc, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, path)
-        except OSError as e:
-            self.c2.log(self.tick, f"回执失败: {name} 写不进 ack.json({type(e).__name__})")
+        ok, err = self._disk_write(d, ACK_FILE,
+                                   json.dumps(doc, ensure_ascii=False, indent=1))
+        if not ok:
+            self.c2.log(self.tick, f"回执失败: {name} 写不进 ack.json({err})")
             return False
         d.pending_ack = False
         self.c2.log(self.tick, f"真实回执: {name} 落盘 ack.json({note or '默认备注'})")
@@ -430,7 +560,7 @@ class Fuyang:
         未绑定宿主的设备不计漂移(它本就声明为纯模拟,磁盘无物可比),
         只进 stats['unbound'] 供人看 —— 否则「一台绑不上」会把整次对账钉成红的。"""
         problems = []
-        if not self.real_root:
+        if not self.real_root and not any(d.real for d in self.devices.values()):
             return True, ["(未绑定真实宿主,纯模拟态;ctl bind 开启)"], {
                 "landed": 0, "acked": 0, "pending": 0, "unbound": len(self.devices)}
         seen, stats = set(), {"landed": 0, "acked": 0, "pending": 0, "unbound": 0}
@@ -453,20 +583,21 @@ class Fuyang:
                 problems.append(f"{d.name} 状态={d.state} 但记录仍留副本哈希(不变量⑤)")
             if has:
                 stats["landed"] += 1
-                path = os.path.join(d.real, UNIT_FILE)
-                try:
-                    with open(path, encoding="utf-8") as f:
-                        doc = json.load(f)
-                except (OSError, ValueError) as e:
-                    problems.append(f"{d.name} 副本读不出({type(e).__name__})")
-                    doc = None
+                dok, dtext = self._disk_read(d, UNIT_FILE)
+                doc = None
+                if dok:
+                    try:
+                        doc = json.loads(dtext)
+                    except ValueError:
+                        problems.append(f"{d.name} 副本不是合法 JSON")
+                else:
+                    problems.append(f"{d.name} 副本读不出({dtext})")
                 if doc is not None:
                     if doc.get("hash") != VIRUS_HASH:
                         problems.append(f"{d.name} 副本 hash={doc.get('hash')} ≠ {VIRUS_HASH}")
                     if doc.get("device") != d.name:
                         problems.append(f"{d.name} 副本内容指向 {doc.get('device')}(串台)")
-                ack_p = os.path.join(d.real, ACK_FILE)
-                has_ack = os.path.exists(ack_p)
+                has_ack = self._disk_exists(d, ACK_FILE)
                 if has_ack:
                     stats["acked"] += 1
                     if not d.pending_ack:
@@ -809,7 +940,8 @@ def save_state(fy: "Fuyang"):
             "copy_hash": d.copy_hash, "ttl_left": d.ttl_left,
             "cleaned_at": d.cleaned_at, "resurrections": d.resurrections,
             "breaker": d.breaker, "beacon_phase": d.beacon_phase,
-            "real": d.real, "pending_ack": d.pending_ack,
+            "real": d.real, "host_spec": d.host_spec,
+            "pending_ack": d.pending_ack,
             "twins": [{"cover": t.cover, "state": t.state, "takeover_at": t.takeover_at}
                       for t in d.twins],
         }
@@ -845,6 +977,7 @@ def load_state():
             cleaned_at=dd["cleaned_at"], resurrections=dd["resurrections"],
             breaker=dd["breaker"], beacon_phase=dd["beacon_phase"],
             real=dd.get("real", ""), pending_ack=dd.get("pending_ack", False),
+            host_spec=dd.get("host_spec", ""),
             twins=[Instance(cover=t["cover"], state=t["state"], takeover_at=t["takeover_at"])
                    for t in dd["twins"]],
         )
@@ -878,6 +1011,9 @@ CTL_HELP = """ctl —— 无会话控制端(状态在 state.json,任何会话/�
 真实传播(设备⇄真实宿主目录,落地=真写文件):
   bind [根目录]              把设备绑到 <根目录>/<设备名>(缺省 fuyang/hosts)
   unbind                     解绑回纯模拟(磁盘文件保留)
+  bindssh <设备> <user@host> <目录>
+                             跨机绑定:宿主在远端机器上,文件经 ssh 落盘
+  unbindssh <设备>           跨机解绑(远端文件保留)
   ack <设备> [备注]          宿主回执:向宿主目录写 ack.json
   verify                     磁盘⇔状态对账(漂移即非零退出码)
   repair [设备]              人工修复对账漂移(缺副本就补落,多副本就删掉)
@@ -917,11 +1053,11 @@ def takeover_report(fy: "Fuyang"):
     for p in pending or ["  (无)"]:
         print("  * " + p if pending else p)
     print("--- 真实传播 ---")
-    if not fy.real_root:
-        print("  未绑定真实宿主(纯模拟态)→ python fuyang.py ctl bind")
+    if not fy.real_root and not any(d.real for d in fy.devices.values()):
+        print("  未绑定真实宿主(纯模拟态)→ python fuyang.py ctl bind / ctl bindssh")
     else:
         ok, problems, stats = fy.verify_real()
-        print(f"  宿主根: {fy.real_root}")
+        print(f"  宿主根: {fy.real_root or '(无本地根,仅跨机宿主)'}")
         print(f"  磁盘副本 {stats.get('landed', 0)} 份 | 已回执 {stats.get('acked', 0)}"
               f" | 待回执 {stats.get('pending', 0)} | 纯模拟 {stats.get('unbound', 0)} 台"
               f" | 对账 {'一致' if ok else '有漂移'}")
@@ -940,12 +1076,13 @@ def live_manifest(fy: "Fuyang"):
     """真实传播待办清单:哪些宿主已落副本等回执、真实副本该干什么。
     这份清单就是给真实 Jcode 会话/swarm worker 的接口契约。"""
     print(f"=== 真实传播待办(tick={fy.tick})===")
-    if not fy.real_root:
-        print(f"尚未绑定真实宿主。先执行: python fuyang.py ctl bind [根目录]")
+    if not fy.real_root and not any(d.real for d in fy.devices.values()):
+        print("尚未绑定真实宿主。先执行: python fuyang.py ctl bind [根目录]")
+        print("(或跨机: python fuyang.py ctl bindssh <设备> <user@host> <目录>)")
         print(f"绑定后,落地就会在宿主目录里写真文件 {UNIT_FILE}")
         return
     ok, problems, stats = fy.verify_real()
-    print(f"宿主根目录: {fy.real_root}")
+    print(f"宿主根目录: {fy.real_root or '(无本地根,仅跨机宿主)'}")
     print(f"磁盘副本 {stats.get('landed', 0)} | 已回执 {stats.get('acked', 0)}"
           f" | 待回执 {stats.get('pending', 0)} | 纯模拟 {stats.get('unbound', 0)} 台"
           f" | 对账 {'一致' if ok else '有漂移'}")
@@ -955,7 +1092,8 @@ def live_manifest(fy: "Fuyang"):
     waiting = [d for d in fy.devices.values() if d.real and d.pending_ack]
     print("--- 待回执宿主(副本已落地,只差宿主自证)---")
     for d in waiting or []:
-        print(f"  {d.name}: 状态={d.state} 宿主={d.real}")
+        host = f"{d.host_spec}:{d.real}" if d.host_spec else d.real
+        print(f"  {d.name}: 状态={d.state} 宿主={host}")
         print(f"        真实副本应执行: python fuyang.py ctl ack {d.name} \"<宿主备注>\"")
     if not waiting:
         print("  (无)")
@@ -1041,6 +1179,12 @@ def ctl(argv):
     elif cmd == "bind":
         n = fy.bind_real(args[0] if args else REAL_ROOT)
         print(f"CTL_BIND n={n}/{len(fy.devices)} root={fy.real_root or '(绑定失败)'}")
+    elif cmd == "bindssh" and len(args) >= 3:
+        okk = fy.bind_ssh(args[0], args[1], args[2])
+        print(f"CTL_BINDSSH {args[0]} → {args[1]}:{args[2]} {'OK' if okk else 'REJECTED'}")
+    elif cmd == "unbindssh" and args:
+        okk = fy.unbind_ssh(args[0])
+        print(f"CTL_UNBINDSSH {args[0]} {'OK' if okk else 'REJECTED'}")
     elif cmd == "unbind":
         fy.unbind_real()
     elif cmd == "ack" and args:

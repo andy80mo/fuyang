@@ -38,7 +38,8 @@ python gui.py             # 桌面 GUI 控制端(独立于 Jcode 会话)
 | 伪装(三层可见性) | 第5节阶段B | 对外:伪装命名+噪声流量+时机抖动(beacon相位逐机错开+10%漏发,看门狗±2tick抖动)+流量形状(成簇突发);对内 C2 审计全真。`cover on/off`,demo 结尾附 C2 真实视图;`python fuyang.py demo naked` 对比裸奔模式;`shape on/off` 切流量形状 |
 | 孪生互备(双实例租约) | 第3节/阶段D(v0.2) | 每逻辑设备一对同 hash 实例,同一时刻只一个醒(另一个休眠);杀一 → 眠者预约 1~3 tick 抖动夺租;杀一双 → 看门狗兜底;互救限 2 次后熔断待人工。`python fuyang.py twin` 三幕验证 |
 | 控制端外化(两条控制通道) | 阶段E(v0.2.1) | 全网状态+C2 标志+审计落盘 `state.json`;`fuyang.py ctl`(任意会话接管,含 `takeover` 接管报告)与 `gui.py` 桌面控制端互为主备;`ctl fix` = 熔断后的人工仲裁入口 |
-| 真实传播(设备⇄真实宿主目录) | 第10节(v0.3) | 设备绑 `<根目录>/<设备名>`(缺省 `hosts/`);落地真写 `viral_unit.json`(三通道+看门狗复活同一 `real_land()`,原子替换),回执真落 `ack.json`;`ctl bind/unbind/ack/verify/repair/live`;写不进/删不掉诚实审计不假装;对账漂移退出码 1,`ctl repair` 人工修复 |
+| 真实传播(设备⇄真实宿主目录) | 第10节(v0.3) | 设备绑 `<根目录>/<设备名>`(缺省 `hosts/`);落地真写 `viral_unit.json`(三通道+看门狗复活同一 `real_land()`,原子替换),回执真落 `ack.json`;`ctl bind/bindssh/unbind/ack/verify/repair/live`;写不进/ssh 不通诚实审计不假装;对账漂移退出码 1,`ctl repair` 人工修复 |
+| 跨机宿主(v0.3.2) | 第10节 | 设备宿主可在远端机器:`ctl bindssh <设备> <user@host> <目录>`,落地/回执/对账/修复经 ssh 字节透传,语义与本地完全一致;探不出 ssh 诚实拒绝绑定;`FUYANG_SSH` 可换桩取证 |
 
 ## demo 剧本里能看到什么
 
@@ -67,6 +68,9 @@ python gui.py             # 桌面 GUI 控制端(独立于 Jcode 会话)
 ```
 python fuyang.py ctl new
 python fuyang.py ctl bind             # 绑定 <根目录>/<设备名>(根目录缺省 福羊\hosts,可指定)
+python fuyang.py ctl bindssh <设备> <user@host> <目录>
+                                      # 跨机绑定:宿主在远端机器上,文件经 ssh 落盘
+python fuyang.py ctl unbindssh <设备> # 跨机解绑(远端文件保留)
 python fuyang.py ctl step 3           # 演化:三通道落地会向宿主目录真写 viral_unit.json
 python fuyang.py ctl live             # 待办清单:谁落了副本等回执 + 真实副本(worker)指令模板
 python fuyang.py ctl ack A "真收到"   # 回执:宿主目录真落 ack.json(受控设备心跳命中自动写)
@@ -76,11 +80,12 @@ python fuyang.py ctl unbind           # 解绑回纯模拟(磁盘文件保留)
 ```
 
 - **绑定** `ctl bind [根目录]`:每台设备一个宿主目录,绑定时做写探针;不可写的设备保持纯模拟,审计记「绑定失败」。已感染设备绑定时「真实补落」一份(账实对齐)。`ctl unbind` 只清状态里的绑定,磁盘文件保留。
+- **跨机宿主** `ctl bindssh <设备> <user@host> <目录>`:宿主在远端机器上,落地/回执/对账/修复全经 ssh(字节透传,路径单引号包裹);探不出 ssh 或写探针失败 → 诚实拒绝并回滚。`FUYANG_SSH` 环境变量可把 ssh 换成桩(`ssh_stub.py`)供取证;`ctl unbindssh` 解绑(远端文件保留)。
 - **落地**:真写 `viral_unit.json`(字段 virus/hash/device/host/landed_at/from/via/payload/ttl_left);主动推送/被动接收/载体传递与看门狗复活走同一个 `real_land()`,原子替换(.tmp + os.replace)。
 - **卸载**:TTL 自毁、被清理(杀软)事件删 `viral_unit.json` 与 `ack.json`;总闸只停传播,不卸磁盘副本。
 - **回执**:落地而无 `ack.json` = 只落了一半(`pending_ack=True`),C2 不当成已确认;重新落地作废旧回执。
 - **诚实失效**:宿主目录写不进 → 审计记「落地失败 … 本次不落地」,状态不改、不假装;卸载删不掉 → 记「卸载失败 … 磁盘与状态将漂移」,由 verify 抓出来。
-- **失效模式取证** `python failure_test.py`:逐条造故障验诚实性(A 占位绑定/B 目录没了/C 副本被删/D 回执被删/E 篡改/F 野副本/G 总闸不卸盘/H 凭空回执被拒/J 只读/K 人工修复两方向+修不了报 FAIL/L 哈希记账同生死/M 并发写踩人留痕/N 未绑定期清理后哈希跟着清)。当前 **34 通过 / 0 失败 / 1 SKIP**;
+- **失效模式取证** `python failure_test.py`:逐条造故障验诚实性(A 占位绑定/B 目录没了/C 副本被删/D 回执被删/E 篡改/F 野副本/G 总闸不卸盘/H 凭空回执被拒/J 只读/K 人工修复两方向+修不了报 FAIL/L 哈希记账同生死/M 并发写踩人留痕/N 未绑定期清理后哈希跟着清/O 跨机 ssh 传输层+ssh 不通诚实报失败)。当前 **41 通过 / 0 失败 / 1 SKIP**;
   Windows 上 `chmod` 对目录常不生效,探不出来就诚实标 SKIP,不当作已验证。
 - **对账** `ctl verify`:状态称感染⇔磁盘有副本;回执标志⇔有 ack.json;hash 必须等于 VIRUS_HASH、device 指向自己(否则「串台」);多出的宿主目录报「野副本」。**不变量⑤:哈希记账与感染状态同生死** —— 感染却无哈希/未感染却留脏哈希也算漂移。有漂移退出码 1。压测新增不变量⑥(磁盘⇄状态一致),由 `stress.py` 校验。
   **未绑定 ≠ 漂移**:绑不上的设备只计入 `unbound` 计数(`ctl live` 列出是哪几台),不钉红整次对账 —— 红只留给真的账实不符。

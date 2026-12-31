@@ -16,6 +16,8 @@
 场景L 哈希记账(不变量⑤):感染却无哈希/未感染却留脏哈希都要被对账拓出来且 repair 抹正
 场景M 并发写:两控制端基于同一旧状态落盘 → revision 递增且覆盖式踩人被审计拓出来
 场景N 未绑定期清理:纯模拟设备被清理时哈希记账跟着清 → 事后绑定对账直接一致(冒烟 flaky 根因)
+场景O 跨机(ssh):用 ssh 桩验传输层语义 —— 绑定/落地/回执/对账全走远端通道;
+  ssh 不通时对账/修复诚实报失败;host_spec 随 state.json 往返。真 sshd 连通性归活体取证
 """
 import json
 import os
@@ -370,6 +372,56 @@ def main():
              ok_n and not any(p.startswith("A ") for p in problems_n),
              f"problems={problems_n}")
         shutil.rmtree(tmp11, ignore_errors=True)
+        # ---- 场景O:跨机(ssh)传输层:用桩取证,ssh 不通就诚实拒绝 ----
+        # 桩把远端 POSIX 路径映射到本地临时目录;验的是传输层语义,不是 ssh 本身。
+        stub_root = tempfile.mkdtemp(prefix="fuyang_fail12_")
+        stub_py = os.path.join(HERE, "ssh_stub.py")
+        old_env = {k: os.environ.get(k)
+                   for k in ("FUYANG_SSH", "STUB_ROOT", "STUB_FAIL")}
+        os.environ["FUYANG_SSH"] = stub_py
+        os.environ["STUB_ROOT"] = stub_root
+        try:
+            fy_o = fuyang._new_network()
+            note("O 跨机:bind_ssh 三连探通过 → 绑上且探针不留残留",
+                 fy_o.bind_ssh("E", "stub@host", "/fuyang/E")
+                 and fy_o.devices["E"].host_spec == "stub@host"
+                 and not os.listdir(os.path.join(stub_root, "fuyang", "E")),
+                 f"spec={fy_o.devices['E'].host_spec!r}")
+            fy_o.spread_order("S", ["E"])
+            note("O 跨机:传播=真写远端文件(桩映射到本地目录可证)",
+                 fy_o.devices["E"].state == ST_DORMANT
+                 and os.path.exists(os.path.join(stub_root, "fuyang", "E", UNIT_FILE)),
+                 f"state={fy_o.devices['E'].state}")
+            note("O 跨机:回执也真写远端", fy_o.real_ack("E", "跨机回执")
+                 and os.path.exists(os.path.join(stub_root, "fuyang", "E", ACK_FILE)))
+            ok_o, problems_o, stats_o = fy_o.verify_real()
+            note("O 跨机:对账走 ssh 通道通过(hash/回执都经远端读)",
+                 ok_o and stats_o["acked"] == 1,
+                 f"problems={problems_o} stats={stats_o}")
+            # ssh 不通:对账必须诚实(报读不出/无副本),repair 也报 FAIL —— 不假装
+            os.environ["STUB_FAIL"] = "1"
+            ok_o2, problems_o2, _ = fy_o.verify_real()
+            fixed_o = fy_o.repair_real("E")
+            note("O 跨机:ssh 不通时对账/修复诚实报失败(不假装一致)",
+                 not ok_o2 and any(p.startswith("E ") for p in problems_o2)
+                 and any(x.startswith("FAIL:") for x in fixed_o),
+                 f"problems={problems_o2[:2]} fixed={fixed_o[:2]}")
+            os.environ.pop("STUB_FAIL")
+            # host_spec 随 state.json 往返(旧状态文件缺字段按默认值读)
+            fuyang.save_state(fy_o)
+            back_o = fuyang.load_state()
+            note("O 跨机:host_spec 随状态往返",
+                 back_o is not None and back_o.devices["E"].host_spec == "stub@host")
+            note("O 跨机:unbindssh → 回纯模拟(远端文件保留,只清标志)",
+                 fy_o.unbind_ssh("E") and fy_o.devices["E"].real == ""
+                 and os.path.exists(os.path.join(stub_root, "fuyang", "E", UNIT_FILE)))
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            shutil.rmtree(stub_root, ignore_errors=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
