@@ -1,7 +1,15 @@
-__pycache__/ 
-*_out.txt 
-stress_output*.txt 
+__pycache__/
+*_out.txt
+stress_output*.txt
 demo_output.txt
 twin_stress*.txt
-state.json 
-gui_shot*.png 
+state.json
+gui_shot*.png
+
+# 真实传播的宿主目录:落地/回执的真文件是运行产物,不是源码
+hosts/
+
+# 临时取证/调试产物
+_*.py
+_*.log
+_*.bat

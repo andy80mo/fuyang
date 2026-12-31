@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-福羊 桌面 GUI 控制端 v0.1
+福羊 桌面 GUI 控制端 v0.3
 ==========================
 第二条外化控制端:完全独立于 Jcode 会话存在。
 与 `fuyang.py ctl` 读写同一个 state.json —— 两条控制端可互相接管
 (任一条拉闸/授权/演化,另一条下次读取即见)。
 
+真实传播:设备表新增「真实宿主」列,右侧新增 绑定宿主 / 宿主回执 / 磁盘对账
+三个按钮 —— 桌面点三下就能把副本落到真实目录并做磁盘⇔状态对账。
+
 用法:
-  python gui.py           # 打开 GUI
+  python gui.py           # 打开 GUI(桌面快捷方式:福羊控制端)
   python gui.py --smoke   # 无头冒烟:演化若干 tick + 状态往返校验,不进主循环
 
 已知简化:两个控制端同时写 state.json 时后写者胜(last-write-wins),
@@ -15,10 +18,11 @@
 """
 import contextlib
 import io
+import os
 import random
 import sys
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog, simpledialog
 
 import fuyang
 from fuyang import (ST_CLEAN, ST_DORMANT, ST_CONTROL, ST_CLEANSED,
@@ -75,10 +79,10 @@ class FuyangGUI:
         mid.pack(fill="both", expand=True)
 
         # 左:设备表
-        cols = ("state", "ttl", "hash", "twins", "breaker")
+        cols = ("name", "state", "ttl", "hash", "real", "twins", "breaker")
         self.tree = ttk.Treeview(mid, columns=cols, show="headings", height=10)
-        heads = ("设备", "状态", "TTL", "副本hash", "孪生", "熔断")
-        widths = (60, 110, 50, 90, 200, 50)
+        heads = ("设备", "状态", "TTL", "副本hash", "真实宿主", "孪生", "熔断")
+        widths = (50, 100, 45, 80, 150, 150, 45)
         for c, h, w in zip(cols, heads, widths):
             self.tree.heading(c, text=h)
             self.tree.column(c, width=w, anchor="w")
@@ -102,6 +106,15 @@ class FuyangGUI:
         row.pack(fill="x")
         ttk.Entry(row, textvariable=self.spread_var, width=14).pack(side="left")
         ttk.Button(row, text="传播", command=self.do_spread).pack(side="left", padx=2)
+
+        # 真实传播(设备⇄真实宿主目录)
+        ttk.Separator(side, orient="horizontal").pack(fill="x", pady=8)
+        ttk.Label(side, text="真实传播:", font=("Microsoft YaHei", 9, "bold")).pack(anchor="w")
+        ttk.Button(side, text="绑定宿主", command=self.do_bind, width=12).pack(fill="x", pady=2)
+        ttk.Button(side, text="宿主回执", command=self.do_ack, width=12).pack(fill="x", pady=2)
+        ttk.Button(side, text="磁盘对账", command=self.do_verify, width=12).pack(fill="x", pady=2)
+        ttk.Button(side, text="修漂移", command=self.do_repair, width=12).pack(fill="x", pady=2)
+
         ttk.Button(side, text="接管报告", command=self.do_takeover, width=12).pack(fill="x", pady=(8, 2))
 
         # 下:审计
@@ -181,6 +194,62 @@ class FuyangGUI:
     def do_carrier(self):
         self._act(lambda: self.fy.carrier_move(""))
 
+    # ---------------------------------------------------------- 真实传播动作
+    def do_bind(self):
+        root = filedialog.askdirectory(initialdir=fuyang.REAL_ROOT,
+                                       title="选真实宿主根目录(设备将各占一个子目录)")
+        if not root:
+            return
+        def run():
+            self.fy.bind_real(root)
+        self._act(run)
+
+    def do_ack(self):
+        d = self._selected()
+        if not d:
+            return
+        note = simpledialog.askstring("宿主回执", f"{d.name} 的宿主备注:",
+                                      initialvalue="副本已就位,等待授权")
+        if note is None:
+            return
+        self._act(lambda: self.fy.real_ack(d.name, note))
+
+    def do_verify(self):
+        """磁盘⇔状态对账:结果弹窗(漂移逐条列出,不藏)"""
+        ok, problems, stats = self.fy.verify_real()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            fuyang.live_manifest(self.fy)
+        win = tk.Toplevel(self.root)
+        win.title("磁盘对账" + ("一致" if ok else " 有漂移"))
+        win.geometry("700x520")
+        txt = tk.Text(win, font=("Consolas", 9))
+        txt.insert("1.0", f"对账结果: {'一致' if ok else '有漂移'}   "
+                          f"磁盘副本={stats.get('landed', 0)} 已回执={stats.get('acked', 0)} "
+                          f"待回执={stats.get('pending', 0)}\n\n")
+        txt.insert("end", buf.getvalue())
+        txt.config(state="disabled")
+        txt.pack(fill="both", expand=True)
+        self._act(lambda: None)          # 落盘 + 刷新(审计里多了对账痕迹)
+
+    def do_repair(self):
+        """人工修复:对账抱出来的漂移当场修(缺副本就补落,多副本就删掉)"""
+        ok, problems, _ = self.fy.verify_real()
+        if ok:
+            messagebox.showinfo("修漂移", "对账一致,无漂移需修。")
+            return
+        detail = "\n".join(problems[:10])
+        if not messagebox.askyesno("修漂移", "将对账抱出的漂移做人工修复:\n" + detail):
+            return
+        self._act(lambda: self.fy.repair_real())
+        ok2, problems2, _ = self.fy.verify_real()
+        if ok2:
+            messagebox.showinfo("修漂移", "已修好,对账恢复一致。")
+        else:
+            messagebox.showwarning(
+                "修漂移:仍有漂移",
+                "修完仍不一致(磁盘写不进/删不掉):\n" + "\n".join(problems2[:10]))
+
     def do_kill(self):
         self._act(self.fy.kill)
 
@@ -223,9 +292,13 @@ class FuyangGUI:
         for d in fy.devices.values():
             twins = ",".join(f"{t.cover}:{t.state}" for t in d.twins)
             ttl = str(d.ttl_left) if d.state == ST_CONTROL else "-"
+            real = ""
+            if d.real:
+                real = d.real.split(os.sep)[-1] if os.sep in d.real else d.real
+                real += " 待回执" if d.pending_ack else " 已回执"
             self.tree.insert("", "end", iid=d.name, tags=(d.state,),
                              values=(d.name, d.state, ttl,
-                                     d.copy_hash or "-", twins,
+                                     d.copy_hash or "-", real, twins,
                                      "熔断" if d.breaker else ""))
         self._cover_var.set(fy.c2.cover)
         self._shape_var.set(fy.c2.shape)
@@ -234,8 +307,9 @@ class FuyangGUI:
         if fy.carrier_holder and fy.carrier_infected:
             carrier += "(携副本)"
         kill = " [总闸停播]" if fy.c2.kill_switch else ""
+        real = "纯模拟" if not fy.real_root else f"真实宿主={fy.real_root}"
         self.status.config(text=(f"tick={fy.tick}  受控={fy.controlled_count}/{fy.unit.max_devices}"
-                                 f"  载体={carrier}{kill}  状态文件=fuyang/state.json"))
+                                 f"  载体={carrier}{kill}  {real}  状态文件=fuyang/state.json"))
         self.refresh_sel()
         self.refresh_audit()
 
@@ -261,7 +335,27 @@ class FuyangGUI:
 
 
 def smoke():
-    """无头冒烟:建 GUI → 演化 → 断言状态往返一致 → 退出"""
+    """无头冒烟:建 GUI → 演化 → 断言状态往返一致 → 真实传播对账 → 退出
+
+    必须自带干净现场:上一轮留下的 state.json 会把别人的状态为带进来
+    (曾因此误报「未感染却有旧哈希」)。所以先把旧状态撑到一边,
+    跑完再原样放回 —— 冒烟测试不得依赖执行顺序。"""
+    backup = None
+    if os.path.exists("state.json"):
+        with open("state.json", encoding="utf-8") as f:
+            backup = f.read()
+        os.remove("state.json")
+    try:
+        _smoke_body()
+    finally:
+        if backup is not None:
+            with open("state.json", "w", encoding="utf-8") as f:
+                f.write(backup)
+    print("GUI_SMOKE_OK")
+
+
+def _smoke_body():
+    import tempfile
     root = tk.Tk()
     root.withdraw()
     gui = FuyangGUI(root)
@@ -282,8 +376,44 @@ def smoke():
             assert dd.copy_hash, f"{name} 落地却无哈希(不变量⑤)"
         if d.state == ST_CLEAN:
             assert not dd.copy_hash, f"{name} 未感染却有哈希(不变量⑤)"
+
+    # 真实传播:绑到临时宿主目录 → 落地→回执→对账必须一致
+    with tempfile.TemporaryDirectory(prefix="fuyang_smoke_") as tmp:
+        gui.fy.bind_real(tmp)
+        assert all(d.real for d in gui.fy.devices.values()), "绑定后应全部有宿主目录"
+        landed = [d for d in gui.fy.devices.values()
+                  if d.state in (ST_DORMANT, ST_CONTROL)]
+        assert landed, "冒烟场景里应有已落地设备"
+        for d in landed:
+            assert os.path.exists(os.path.join(d.real, fuyang.UNIT_FILE)), \
+                f"{d.name} 声称落地但磁盘无副本"
+            assert d.pending_ack, f"{d.name} 刚落地却不是待回执"
+        ok, problems, stats = gui.fy.verify_real()
+        assert ok, f"落地后对账不一致: {problems}"
+        assert stats["landed"] == len(landed), "磁盘副本计数不对"
+        assert stats["pending"] == len(landed), "待回执计数不对"
+        for d in landed:
+            assert gui.fy.real_ack(d.name, "冒烟回执"), f"{d.name} 回执失败"
+            assert not d.pending_ack, f"{d.name} 回执后仍标待回执"
+            assert os.path.exists(os.path.join(d.real, fuyang.ACK_FILE)), \
+                f"{d.name} 回执后磁盘无 ack.json"
+        ok2, problems2, stats2 = gui.fy.verify_real()
+        assert ok2, f"回执后对账不一致: {problems2}"
+        assert stats2["acked"] == len(landed), "已回执计数不对"
+        # 人工造一条漂移:删磁盘副本但不动状态 → 对账必须报
+        os.remove(os.path.join(landed[0].real, fuyang.UNIT_FILE))
+        ok3, problems3, _ = gui.fy.verify_real()
+        assert not ok3, "删了磁盘副本而对账仍报一致(对账失灵)"
+        assert any(landed[0].name in p for p in problems3), "漂移未指向该设备"
+        # 人工修复入口:删掉的副本要能真的修回来,修完对账恢复一致
+        repaired = gui.fy.repair_real(landed[0].name)
+        assert any("补落副本" in x for x in repaired), f"repair 没补回副本: {repaired}"
+        assert os.path.exists(os.path.join(landed[0].real, fuyang.UNIT_FILE)), \
+            "repair 声称补落但磁盘上没文件"
+        ok4, problems4, _ = gui.fy.verify_real()
+        assert ok4, f"repair 后对账仍不一致: {problems4}"
+        assert gui.fy.devices[landed[0].name].copy_hash, "repair 后哈希记账仍为空(不变量⑤)"
     root.destroy()
-    print("GUI_SMOKE_OK")
 
 
 if __name__ == "__main__":

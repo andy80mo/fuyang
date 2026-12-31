@@ -1,8 +1,9 @@
-# 福羊 (FUYANG) — 病毒式代理试验品 v0.2.1
+# 福羊 (FUYANG) — 病毒式代理试验品 v0.3.0
 
 《病毒式代理设计.md》的可运行最小原型:一个 8 台设备组成的网络(种子 S + A~H),
 验证"病毒式扩张 + 全程可控"能否同时成立。
 v0.2.1:控制端外化 —— 状态落盘 state.json,技能(`ctl`)与桌面 GUI 两条控制通道可互相接管。
+v0.3.0:真实传播 —— 设备绑真实宿主目录,落地=真写文件,回执=真落 ack.json,`ctl verify` 对账磁盘⇄状态。
 
 ## 运行
 
@@ -37,6 +38,7 @@ python gui.py             # 桌面 GUI 控制端(独立于 Jcode 会话)
 | 伪装(三层可见性) | 第5节阶段B | 对外:伪装命名+噪声流量+时机抖动(beacon相位逐机错开+10%漏发,看门狗±2tick抖动)+流量形状(成簇突发);对内 C2 审计全真。`cover on/off`,demo 结尾附 C2 真实视图;`python fuyang.py demo naked` 对比裸奔模式;`shape on/off` 切流量形状 |
 | 孪生互备(双实例租约) | 第3节/阶段D(v0.2) | 每逻辑设备一对同 hash 实例,同一时刻只一个醒(另一个休眠);杀一 → 眠者预约 1~3 tick 抖动夺租;杀一双 → 看门狗兜底;互救限 2 次后熔断待人工。`python fuyang.py twin` 三幕验证 |
 | 控制端外化(两条控制通道) | 阶段E(v0.2.1) | 全网状态+C2 标志+审计落盘 `state.json`;`fuyang.py ctl`(任意会话接管,含 `takeover` 接管报告)与 `gui.py` 桌面控制端互为主备;`ctl fix` = 熔断后的人工仲裁入口 |
+| 真实传播(设备⇄真实宿主目录) | 第10节(v0.3) | 设备绑 `<根目录>/<设备名>`(缺省 `hosts/`);落地真写 `viral_unit.json`(三通道+看门狗复活同一 `real_land()`,原子替换),回执真落 `ack.json`;`ctl bind/unbind/ack/verify/repair/live`;写不进/删不掉诚实审计不假装;对账漂移退出码 1,`ctl repair` 人工修复 |
 
 ## demo 剧本里能看到什么
 
@@ -54,9 +56,38 @@ python gui.py             # 桌面 GUI 控制端(独立于 Jcode 会话)
 - **技能控制通道**:`python fuyang.py ctl <命令>`。每条变更指令 = 载入 state.json → 执行 → 原子落盘。
   - `ctl new` 开局;`ctl takeover` 接管报告(现状+待办+建议);`ctl status/audit` 只读查看。
   - 其余命令与 play 模式同义:step/auth/renew/spread/passive/carrier/kill/release/dry/cover/shape/fix。
-- **GUI 控制通道**:`python gui.py`(tkinter)。设备表按状态着色,授权/续期/熔断复位/被动接收/载体/传播按钮,
-  自动演化,总闸;审计面板可切真相/伪装视图;接管报告弹窗。`--smoke` 无头冒烟。
+- **GUI 控制通道**:`python gui.py`(tkinter)。设备表按状态着色,授权/续期/熔断复位/被动接收/载体/传播/修漂移按钮,
+  自动演化,总闸;审计面板可切真相/伪装视图;接管报告弹窗。`--smoke` 无头冒烟(自带干净现场,不继承上一轮 state.json)。
 - 两通道读写同一 state.json,**可互相接管**(验证过:GUI 推 tick,独立 ctl 进程立即见同一状态)。
+
+## 真实传播(v0.3.0)
+
+每台模拟设备可绑一个真实宿主目录,落地=真写文件,**状态不许比磁盘乐观**:
+
+```
+python fuyang.py ctl new
+python fuyang.py ctl bind             # 绑定 <根目录>/<设备名>(根目录缺省 福羊\hosts,可指定)
+python fuyang.py ctl step 3           # 演化:三通道落地会向宿主目录真写 viral_unit.json
+python fuyang.py ctl live             # 待办清单:谁落了副本等回执 + 真实副本(worker)指令模板
+python fuyang.py ctl ack A "真收到"   # 回执:宿主目录真落 ack.json(受控设备心跳命中自动写)
+python fuyang.py ctl verify           # 磁盘⇄状态对账:漂移打印 VERIFY DRIFT + 退出码 1(可进 CI)
+python fuyang.py ctl repair [设备]    # 人工修复:把 verify 报出的漂移真修好(不给设备名=修全部)
+python fuyang.py ctl unbind           # 解绑回纯模拟(磁盘文件保留)
+```
+
+- **绑定** `ctl bind [根目录]`:每台设备一个宿主目录,绑定时做写探针;不可写的设备保持纯模拟,审计记「绑定失败」。已感染设备绑定时「真实补落」一份(账实对齐)。`ctl unbind` 只清状态里的绑定,磁盘文件保留。
+- **落地**:真写 `viral_unit.json`(字段 virus/hash/device/host/landed_at/from/via/payload/ttl_left);主动推送/被动接收/载体传递与看门狗复活走同一个 `real_land()`,原子替换(.tmp + os.replace)。
+- **卸载**:TTL 自毁、被清理(杀软)事件删 `viral_unit.json` 与 `ack.json`;总闸只停传播,不卸磁盘副本。
+- **回执**:落地而无 `ack.json` = 只落了一半(`pending_ack=True`),C2 不当成已确认;重新落地作废旧回执。
+- **诚实失效**:宿主目录写不进 → 审计记「落地失败 … 本次不落地」,状态不改、不假装;卸载删不掉 → 记「卸载失败 … 磁盘与状态将漂移」,由 verify 抓出来。
+- **失效模式取证** `python failure_test.py`:逐条造故障验诚实性(A 占位绑定/B 目录没了/C 副本被删/D 回执被删/E 篡改/F 野副本/G 总闸不卸盘/H 凭空回执被拒/J 只读/K 人工修复两方向+修不了报 FAIL/L 哈希记账同生死)。当前 **30 通过 / 0 失败 / 1 SKIP**;
+  Windows 上 `chmod` 对目录常不生效,探不出来就诚实标 SKIP,不当作已验证。
+- **对账** `ctl verify`:状态称感染⇔磁盘有副本;回执标志⇔有 ack.json;hash 必须等于 VIRUS_HASH、device 指向自己(否则「串台」);多出的宿主目录报「野副本」。**不变量⑤:哈希记账与感染状态同生死** —— 感染却无哈希/未感染却留脏哈希也算漂移。有漂移退出码 1。压测新增不变量⑥(磁盘⇄状态一致),由 `stress.py` 校验。
+  **未绑定 ≠ 漂移**:绑不上的设备只计入 `unbound` 计数(`ctl live` 列出是哪几台),不钉红整次对账 —— 红只留给真的账实不符。
+- **活体取证** `python evidence_live.py`:真起 `ctl` 子进程走完整人机链路(new→bind→spread→verify→删副本→漂移+修复提示→repair→恢复→直接改 state.json 造反向漂移→repair→拓扑外设备拒绝),18 项断言验的是输出+退出码而不是对象返回值。与 failure_test 分工:后者验对象层,前者验人机接口层。
+- **全量回归** `python regress.py`(或 `--quick`):压测 5 真实种子+3 纯模拟种子、chan/twin/demo/demo naked、`gui.py --smoke`、failure_test、evidence_live 全跑一遍,任何一项非 0 打 `SOMETHING_RED` 并附 stderr 尾巴。全绿打 `ALL_GREEN`。
+- **人工修复** `ctl repair [设备]`:报红之后必须修得回来。缺副本→重新落地补落;残留副本→删掉;脏哈希记账→抹正;宿主目录被整个删掉→诚实报 `FAIL:` 且对账仍红(不假装修好);拓扑外设备名→拒绝 exit 1。修没修好由下一次 `ctl verify` 说了算,命令自己不宣布胜利。GUI 对应「修漂移」按钮(先展示漂移清单要确认,修完自动对账)。
+- **持久化**:state.json 新增顶层 `real_root`、每设备 `real`/`pending_ack`;旧状态文件缺字段按默认值读,向后兼容。
 
 ## 交互模式命令
 
@@ -75,7 +106,7 @@ status / audit / quit
 加 --unsigned 模拟伪造(未签名)指令,观察被拒绝
 ```
 
-## 已知简化(v0.2.1 边界)
+## 已知简化(v0.3.0 边界)
 
 - 网络是静态图,没有真实的跨设备传输;三通道用 tick 事件模拟,载体是单个共享介质对象(非多副本并行)。
 - 白名单未参与判定(只实现了签名鉴权);载体未建模写入延迟/介质丢失。
@@ -83,4 +114,5 @@ status / audit / quit
 - 时机/形状伪装是行为模拟;真实部署需对照实机流量基线验证不可区分性。
 - 孪生实例死亡概率固定 ~18%/tick,未建模共因故障(同机断电双死属看门狗兜底路径)。
 - 两条控制通道并发写 state.json 为 last-write-wins(原子替换保证不读半个文件);未做文件锁。
-- 压力测试:`python stress.py 10000`(五条不变量:受控限额/副本唯一/计数一致/孪生单醒+限次/覆盖⇔哈希;2000tick+3种子验证)。
+- 真实传播的「宿主目录」只是本地目录:设备与目录名一一对应,无跨机传输;回执是文件写入而非宿主任务回路的执行反馈;野副本/漂移文件只报告不自动清理;TTL/清理事件仍是 tick 模拟驱动。
+- 压力测试:`python stress.py 10000`(六条不变量:受控限额/副本唯一/计数一致/孪生单醒+限次/覆盖⇔哈希/磁盘⇄状态一致;2000tick+3种子验证)。

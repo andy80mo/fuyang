@@ -13,6 +13,8 @@
   - 伪装三层:命名层 + 时机抖动(beacon 相位) + 流量形状(成簇突发)
   - dry-run:只规划不执行
   - 控制端外化:全网状态落盘 state.json,ctl(任意会话)/ GUI 两条控制通道互为主备
+  - 真实传播:设备可绑真实宿主目录,落地=真写文件,回执=真落 ack.json,
+    并可随时做「磁盘⇔状态」对账(ctl verify),状态不许比磁盘乐观
 
 用法:
   python fuyang.py demo     #  scripted 演示场景(推荐先看这个)
@@ -38,6 +40,11 @@ ST_CLEANSED = "已清理"        # 被看门狗盯上的复活对象
 
 VIRUS_NAME = "福羊"
 VIRUS_HASH = hashlib.sha256(VIRUS_NAME.encode()).hexdigest()[:8]
+
+# ---- 真实传播层:把模拟设备绑到真实宿主目录,落地=真写文件 ----
+REAL_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hosts")
+UNIT_FILE = "viral_unit.json"   # 落地副本本体(病毒单元)
+ACK_FILE  = "ack.json"          # 宿主回执(副本自证:真收到、真跑过)
 
 # ---- 伪装层(原理③):宿主看到的是伪装版,指挥端看到的是真相 ----
 # 两层可见性:对外伪装(混入正常流量),对内诚实(审计全真)
@@ -90,6 +97,8 @@ class Device:
     resurrections: int = 0     # 本机累计互救次数(熔断计数)
     breaker: bool = False      # 熔断:停止互救,等人工/C2
     beacon_phase: int = -1     # beacon 相位(时机抖动伪装,懒初始化)
+    real: str = ""             # 真实宿主目录(空=纯模拟,非空=落地写真文件)
+    pending_ack: bool = False  # 真副本已落地但宿主回执未到(C2 不当成已确认)
 
 @dataclass
 class ViralUnit:
@@ -158,6 +167,7 @@ class Fuyang:
         self.carrier_holder = ""    # 载体当前所在设备(空=未拾取)
         self.carrier_infected = False  # 载体是否已携带副本
         self.watchdog_next = unit.watchdog_interval   # 下次看门狗巡检(带抖动)
+        self.real_root = ""            # 真实宿主根目录(空=纯模拟)
 
     # ---------- 指令(全部要求鉴权;未签名指令一律拒绝) ----------
     def authorize(self, name: str, signed: bool = True, renew: bool = False):
@@ -206,6 +216,8 @@ class Fuyang:
             if self.c2.dry_run:
                 self.c2.log(self.tick, f"[dry-run] 将从 {from_name} 推送到 {tname}")
                 continue
+            if not self.real_land(t, from_name, "主动推送"):
+                continue                                   # 真实写不进 → 本次不落地(不假装)
             t.state = ST_DORMANT                          # 落地=未受控静默
             t.copy_hash = VIRUS_HASH
             landed.append(tname)
@@ -232,6 +244,8 @@ class Fuyang:
             return False
         if self.c2.dry_run:
             self.c2.log(self.tick, f"[dry-run] 被动接收将向 {requester} 落副本")
+            return False
+        if not self.real_land(r, f"{host}(被动)", "被动接收"):
             return False
         r.state = ST_DORMANT
         r.copy_hash = VIRUS_HASH
@@ -265,13 +279,249 @@ class Fuyang:
         if self.c2.dry_run:
             self.c2.log(self.tick, f"[dry-run] 载体将向 {dest.name} 落地副本")
             return
+        if not self.real_land(dest, self.carrier_holder or "介质", "载体传递"):
+            return
         dest.state = ST_DORMANT
         dest.copy_hash = VIRUS_HASH
         self.c2.log(self.tick, f"载体同步: {dest.name} 落地副本(未受控,待唤醒)")
         self.install_twins(dest)
 
+    # ---------- 真实传播层:模拟设备 ⇄ 真实宿主目录 ----------
+    # 设计原则:状态(state.json)是账本,磁盘是事实。两者不一致就是对账问题,
+    # 而不是「以状态为准」。写不进 → 落地失败(状态回滚),删不掉 → 漂移上报。
+    def bind_real(self, root: str = REAL_ROOT) -> int:
+        """把每台模拟设备绑到真实宿主目录 root/<设备名>/。
+        绑定只声明真实身份,不立刻落副本;已感染设备补落一份(账实对齐)。"""
+        try:
+            os.makedirs(root, exist_ok=True)
+        except OSError as e:
+            self.c2.log(self.tick, f"绑定失败: 真实根目录建不出来({type(e).__name__}) → 保持纯模拟")
+            return 0
+        n = 0
+        for name, d in self.devices.items():
+            path = os.path.join(root, name)
+            try:
+                os.makedirs(path, exist_ok=True)
+                probe = os.path.join(path, ".probe")       # 写探针:只读目录在这里就暴雷
+                with open(probe, "w", encoding="utf-8") as f:
+                    f.write("x")
+                os.remove(probe)
+            except OSError as e:
+                d.real = ""
+                self.c2.log(self.tick,
+                            f"绑定失败: {name} → {path} 不可写({type(e).__name__}),该设备保持纯模拟")
+                continue
+            d.real = path
+            n += 1
+        self.real_root = root
+        self.c2.log(self.tick, f"真实绑定: {n}/{len(self.devices)} 台设备 → {root}(落地将写真文件)")
+        backfilled = 0
+        for d in self.devices.values():
+            if d.real and d.state in (ST_DORMANT, ST_CONTROL) and not self._real_unit_exists(d):
+                if self.real_land(d, "绑定补落", "账实对齐"):
+                    backfilled += 1
+        if backfilled:
+            self.c2.log(self.tick, f"真实补落: {backfilled} 台已感染设备补上磁盘副本")
+        return n
+
+    def unbind_real(self):
+        """解绑:清空真实身份(磁盘目录与文件保留,不替用户删数据)"""
+        n = sum(1 for d in self.devices.values() if d.real)
+        for d in self.devices.values():
+            d.real, d.pending_ack = "", False
+        self.real_root = ""
+        self.c2.log(self.tick, f"真实解绑: {n} 台设备回到纯模拟(磁盘文件保留)")
+
+    @staticmethod
+    def _real_unit_exists(d: "Device") -> bool:
+        return bool(d.real) and os.path.exists(os.path.join(d.real, UNIT_FILE))
+
+    def real_land(self, d: "Device", src: str, via: str) -> bool:
+        """真实落地:向宿主目录原子写 viral_unit.json(病毒单元本体)。
+        诚实失效模式:写不进(只读/磁盘满/被占用)→ 返回 False,调用方不得改状态,
+        状态就不会假装「已落地」。"""
+        if not d.real:
+            return True                                     # 未绑定真实宿主 = 纯模拟
+        doc = {
+            "virus": VIRUS_NAME, "hash": VIRUS_HASH,
+            "device": d.name, "host": d.real,
+            "landed_at": self.tick, "from": src, "via": via,
+            "payload": self.unit.payload, "ttl_left": d.ttl_left,
+        }
+        path = os.path.join(d.real, UNIT_FILE)
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(doc, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+            ack = os.path.join(d.real, ACK_FILE)
+            if os.path.exists(ack):
+                os.remove(ack)                             # 重新落地:旧回执作废
+        except OSError as e:
+            self.c2.log(self.tick,
+                        f"落地失败: {d.name} 真实目录写不进({type(e).__name__}) → 本次不落地")
+            return False
+        d.pending_ack = True
+        d.copy_hash = VIRUS_HASH              # 副本落地 → 哈希记账跟着落(不变量⑤)
+        self.c2.log(self.tick, f"真实落地: {d.name} → {path}(来自 {src}/{via})")
+        return True
+
+    def real_unland(self, d: "Device", reason: str):
+        """真实卸载:TTL 自毁/被清理 → 删磁盘副本与回执。
+        删不掉就诚实上报(verify 会抓到这条漂移),不假装清干净了。"""
+        if not d.real:
+            return True
+        stuck = ""
+        for fn in (UNIT_FILE, ACK_FILE):
+            p = os.path.join(d.real, fn)
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError as e:
+                stuck = f"{fn} 删不掉({type(e).__name__})"
+        if stuck:
+            self.c2.log(self.tick, f"卸载失败: {d.name} {stuck} → 磁盘与状态将漂移")
+            return False
+        d.pending_ack = False
+        d.copy_hash = ""                      # 副本没了 → 哈希记账也得清(不变量⑤)
+        self.c2.log(self.tick, f"真实卸载: {d.name} 副本与回执已删除({reason})")
+        return True
+
+    def real_ack(self, name: str, note: str = "") -> bool:
+        """宿主回执:副本自己写 ack.json,证明「真收到、真跑过」。
+        没回执文件的落地 = 只落了一半,C2 不当成已确认。"""
+        d = self.devices.get(name)
+        if d is None:
+            self.c2.log(self.tick, f"指令拒绝: 回执对象 {name} 不在拓扑里")
+            return False
+        if not d.real:
+            self.c2.log(self.tick, f"指令拒绝: {name} 未绑定真实宿主,回执无处可落")
+            return False
+        if not self._real_unit_exists(d):
+            self.c2.log(self.tick, f"请求拒绝: {name} 磁盘上无副本,回执无据可凭")
+            return False
+        doc = {"device": d.name, "host": d.real, "hash": VIRUS_HASH,
+               "acked_at": self.tick, "state": d.state,
+               "note": note or "副本已就位,等待授权"}
+        path = os.path.join(d.real, ACK_FILE)
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(doc, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+        except OSError as e:
+            self.c2.log(self.tick, f"回执失败: {name} 写不进 ack.json({type(e).__name__})")
+            return False
+        d.pending_ack = False
+        self.c2.log(self.tick, f"真实回执: {name} 落盘 ack.json({note or '默认备注'})")
+        return True
+
+    def verify_real(self):
+        """磁盘⇔状态对账。返回 (ok, 问题列表, 统计)。
+        规则:状态称感染(DORMANT/CONTROL) ⇔ 磁盘有 viral_unit.json;
+             回执标志⇔ ack.json 存在;副本内容 hash/设备名必须对得上;
+             磁盘上多出的宿主目录(野副本)也要报。
+        未绑定宿主的设备不计漂移(它本就声明为纯模拟,磁盘无物可比),
+        只进 stats['unbound'] 供人看 —— 否则「一台绑不上」会把整次对账钉成红的。"""
+        problems = []
+        if not self.real_root:
+            return True, ["(未绑定真实宿主,纯模拟态;ctl bind 开启)"], {
+                "landed": 0, "acked": 0, "pending": 0, "unbound": len(self.devices)}
+        seen, stats = set(), {"landed": 0, "acked": 0, "pending": 0, "unbound": 0}
+        for d in self.devices.values():
+            if not d.real:
+                stats["unbound"] += 1
+                continue
+            seen.add(os.path.normcase(os.path.abspath(d.real)))
+            has = self._real_unit_exists(d)
+            infected = d.state in (ST_DORMANT, ST_CONTROL)
+            if infected and not has:
+                problems.append(f"{d.name} 状态={d.state} 但磁盘无副本(状态比磁盘乐观)")
+            if not infected and has:
+                problems.append(f"{d.name} 状态={d.state} 但磁盘仍有副本(卸载未清)")
+            # 不变量⑤:哈希记账必须与感染状态一致。只查磁盘不查记账的话,
+            # 「状态未感染却还挂着副本哈希」这类脏账对账是看不见的。
+            if infected and not d.copy_hash:
+                problems.append(f"{d.name} 状态={d.state} 但记录无副本哈希(不变量⑤)")
+            if not infected and d.copy_hash:
+                problems.append(f"{d.name} 状态={d.state} 但记录仍留副本哈希(不变量⑤)")
+            if has:
+                stats["landed"] += 1
+                path = os.path.join(d.real, UNIT_FILE)
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        doc = json.load(f)
+                except (OSError, ValueError) as e:
+                    problems.append(f"{d.name} 副本读不出({type(e).__name__})")
+                    doc = None
+                if doc is not None:
+                    if doc.get("hash") != VIRUS_HASH:
+                        problems.append(f"{d.name} 副本 hash={doc.get('hash')} ≠ {VIRUS_HASH}")
+                    if doc.get("device") != d.name:
+                        problems.append(f"{d.name} 副本内容指向 {doc.get('device')}(串台)")
+                ack_p = os.path.join(d.real, ACK_FILE)
+                has_ack = os.path.exists(ack_p)
+                if has_ack:
+                    stats["acked"] += 1
+                    if not d.pending_ack:
+                        pass                                # 已确认,正常
+                    else:
+                        problems.append(f"{d.name} 磁盘已有 ack.json 但状态说回执未到")
+                elif d.pending_ack:
+                    stats["pending"] += 1
+                else:
+                    problems.append(f"{d.name} 状态说回执已到但磁盘无 ack.json")
+        if os.path.isdir(self.real_root):
+            for ent in sorted(os.listdir(self.real_root)):
+                p = os.path.join(self.real_root, ent)
+                if os.path.isdir(p) and os.path.normcase(os.path.abspath(p)) not in seen:
+                    problems.append(f"{ent}/ 磁盘上有宿主目录但拓扑里没有(野副本)")
+        return (not problems), problems, stats
+
+    def repair_real(self, name: str = "") -> list:
+        """人工修复入口:把对账抱出来的漂移真正修好(而不是只报警)。
+        两个方向都得修,修不了就诚实返回失败:
+          状态称感染但磁盘无副本 → 补落一份(重新落地,回执重新等待);
+          状态未感染但磁盘仍有副本 → 删掉残留副本(卸载)。
+        未绑定宿主的设备无物可修,跳过。name 为空 = 修全部漂移设备。"""
+        if name and name not in self.devices:
+            self.c2.log(self.tick, f"指令拒绝: 修复对象 {name} 不在拓扑里")
+            return [f"FAIL:无此设备 {name}"]
+        targets = ([self.devices[name]] if name else list(self.devices.values()))
+        fixed, failed = [], []
+        for d in targets:
+            if not d.real:
+                continue
+            has = self._real_unit_exists(d)
+            infected = d.state in (ST_DORMANT, ST_CONTROL)
+            disk_ok = True
+            if infected and not has:
+                disk_ok = self.real_land(d, "人工修复", "对账修复")
+                fixed.append(f"{d.name} 补落副本") if disk_ok \
+                    else failed.append(f"{d.name} 补落写不进")
+            elif not infected and has:
+                disk_ok = self.real_unland(d, "人工对账修复")
+                fixed.append(f"{d.name} 删除残留副本") if disk_ok \
+                    else failed.append(f"{d.name} 残留副本删不掉")
+            # 记账层:磁盘修好(或本就一致)之后,把脏的哈希记账也抹正。
+            # 磁盘那一步没修成时不动记账 —— 否则就是「磁盘空着、账上说有副本」的假对齐。
+            if disk_ok:
+                if d.state in (ST_DORMANT, ST_CONTROL):
+                    if d.copy_hash != VIRUS_HASH:
+                        d.copy_hash = VIRUS_HASH
+                        fixed.append(f"{d.name} 补回副本哈希记账")
+                elif d.copy_hash:
+                    d.copy_hash = ""
+                    fixed.append(f"{d.name} 清掉脏哈希记账")
+        if fixed or failed:
+            self.c2.log(self.tick, "人工修复: " +
+                        ("; ".join(fixed) if fixed else "无项成功") +
+                        ((" | 修不了: " + "; ".join(failed)) if failed else ""))
+        return fixed + [f"FAIL:{f}" for f in failed]
+
     def kill(self):
-        """总闸:全局停播,受控设备一律转静默(同步回收计数,防预算门失真)"""
+        """总闸:全局停播,受控设备一律转静默(同步回收计数,防预算门失真)。
+        注意:总闸只停传播,不卸磁盘副本 —— 卸载是另一个动作(TTL/清理)。"""
         self.c2.kill_switch = True
         n = 0
         for d in self.devices.values():
@@ -389,10 +639,13 @@ class Fuyang:
                     self.receipts.append((d.name, t, self.unit.payload))
                     if random.random() < 0.3:
                         self.c2.log(t, f"心跳+回执: {d.name} 执行「{self.unit.payload}」OK,可达")
+                    if d.real and d.pending_ack:
+                        self.real_ack(d.name, note=f"beacon 自动回执(payload={self.unit.payload})")
                 if d.ttl_left <= 0:                      # TTL 到期自毁
                     d.state = ST_CLEAN
                     d.copy_hash = ""
                     self.controlled_count -= 1
+                    self.real_unland(d, "TTL 到期自毁")
                     self.c2.log(t, f"TTL到期: {d.name} 副本自毁 → {ST_CLEAN}")
 
         # 2) 未受控设备:只能听。监听新邻居请求,但绝不主动传播
@@ -425,6 +678,7 @@ class Fuyang:
                     self.controlled_count -= 1
                 v.state = ST_CLEANSED
                 v.cleaned_at = t
+                self.real_unland(v, "被清理(杀软)")
                 self.c2.log(t, f"清理事件: {v.name} 副本被清除 → {ST_CLEANSED}")
 
         # 4) 看门狗:周期巡检(带抖动),复活=恢复覆盖(掉线/被清设备补一份,非增殖)
@@ -433,6 +687,9 @@ class Fuyang:
                 if d.state == ST_CLEANSED and self.controlled_count < self.unit.max_devices:
                     if self.c2.dry_run:
                         self.c2.log(t, f"[dry-run] 看门狗将复活 {d.name}")
+                        continue
+                    if not self.real_land(d, "看门狗", "复活补落"):
+                        self.c2.log(t, f"复活失败: {d.name} 磁盘写不进,保持已清理等人工")
                         continue
                     d.state = ST_DORMANT                 # 复活后回到未受控,重新排队授权
                     d.copy_hash = VIRUS_HASH
@@ -491,6 +748,7 @@ def save_state(fy: "Fuyang"):
         "carrier_holder": fy.carrier_holder,
         "carrier_infected": fy.carrier_infected,
         "watchdog_next": fy.watchdog_next,
+        "real_root": fy.real_root,
         "unit": dict(vars(fy.unit)),
         "c2": {
             "kill_switch": fy.c2.kill_switch,
@@ -508,6 +766,7 @@ def save_state(fy: "Fuyang"):
             "copy_hash": d.copy_hash, "ttl_left": d.ttl_left,
             "cleaned_at": d.cleaned_at, "resurrections": d.resurrections,
             "breaker": d.breaker, "beacon_phase": d.beacon_phase,
+            "real": d.real, "pending_ack": d.pending_ack,
             "twins": [{"cover": t.cover, "state": t.state, "takeover_at": t.takeover_at}
                       for t in d.twins],
         }
@@ -534,6 +793,7 @@ def load_state():
             copy_hash=dd["copy_hash"], ttl_left=dd["ttl_left"],
             cleaned_at=dd["cleaned_at"], resurrections=dd["resurrections"],
             breaker=dd["breaker"], beacon_phase=dd["beacon_phase"],
+            real=dd.get("real", ""), pending_ack=dd.get("pending_ack", False),
             twins=[Instance(cover=t["cover"], state=t["state"], takeover_at=t["takeover_at"])
                    for t in dd["twins"]],
         )
@@ -544,6 +804,7 @@ def load_state():
     fy.carrier_holder = data["carrier_holder"]
     fy.carrier_infected = data["carrier_infected"]
     fy.watchdog_next = data["watchdog_next"]
+    fy.real_root = data.get("real_root", "")
     return fy
 
 CTL_HELP = """ctl —— 无会话控制端(状态在 state.json,任何会话/脚本可接管)
@@ -560,6 +821,14 @@ CTL_HELP = """ctl —— 无会话控制端(状态在 state.json,任何会话/�
   fix <设备>                 人工/C2 仲裁:熔断复位
   audit [n]                  最近 n 条审计(缺省 20)
   takeover                   接管报告(下一步该干什么)
+
+真实传播(设备⇄真实宿主目录,落地=真写文件):
+  bind [根目录]              把设备绑到 <根目录>/<设备名>(缺省 fuyang/hosts)
+  unbind                     解绑回纯模拟(磁盘文件保留)
+  ack <设备> [备注]          宿主回执:向宿主目录写 ack.json
+  verify                     磁盘⇔状态对账(漂移即非零退出码)
+  repair [设备]              人工修复对账漂移(缺副本就补落,多副本就删掉)
+  live                       真实传播待办清单(给真实副本/worker 的指令)
 """
 
 def takeover_report(fy: "Fuyang"):
@@ -594,10 +863,60 @@ def takeover_report(fy: "Fuyang"):
     print("--- 待办 ---")
     for p in pending or ["  (无)"]:
         print("  * " + p if pending else p)
+    print("--- 真实传播 ---")
+    if not fy.real_root:
+        print("  未绑定真实宿主(纯模拟态)→ python fuyang.py ctl bind")
+    else:
+        ok, problems, stats = fy.verify_real()
+        print(f"  宿主根: {fy.real_root}")
+        print(f"  磁盘副本 {stats.get('landed', 0)} 份 | 已回执 {stats.get('acked', 0)}"
+              f" | 待回执 {stats.get('pending', 0)} | 纯模拟 {stats.get('unbound', 0)} 台"
+              f" | 对账 {'一致' if ok else '有漂移'}")
+        for p in problems[:8]:
+            print(f"  ! {p}")
+        if not ok:
+            pending.append("磁盘与状态漂移 → ctl repair(人工修复入口)")
+        if not ok or stats.get("pending", 0):
+            print("  → python fuyang.py ctl verify / ctl live 看明细")
     print("--- 接管入口 ---")
     print("  python fuyang.py ctl step 1     # 演化一个 tick")
     print("  python fuyang.py ctl audit 20   # 看最近审计")
     print("  python gui.py                   # 或开桌面 GUI 控制端")
+
+def live_manifest(fy: "Fuyang"):
+    """真实传播待办清单:哪些宿主已落副本等回执、真实副本该干什么。
+    这份清单就是给真实 Jcode 会话/swarm worker 的接口契约。"""
+    print(f"=== 真实传播待办(tick={fy.tick})===")
+    if not fy.real_root:
+        print(f"尚未绑定真实宿主。先执行: python fuyang.py ctl bind [根目录]")
+        print(f"绑定后,落地就会在宿主目录里写真文件 {UNIT_FILE}")
+        return
+    ok, problems, stats = fy.verify_real()
+    print(f"宿主根目录: {fy.real_root}")
+    print(f"磁盘副本 {stats.get('landed', 0)} | 已回执 {stats.get('acked', 0)}"
+          f" | 待回执 {stats.get('pending', 0)} | 纯模拟 {stats.get('unbound', 0)} 台"
+          f" | 对账 {'一致' if ok else '有漂移'}")
+    if stats.get("unbound"):
+        names = [d.name for d in fy.devices.values() if not d.real]
+        print(f"未绑定宿主(纯模拟,不参与落地): {' '.join(names)}")
+    waiting = [d for d in fy.devices.values() if d.real and d.pending_ack]
+    print("--- 待回执宿主(副本已落地,只差宿主自证)---")
+    for d in waiting or []:
+        print(f"  {d.name}: 状态={d.state} 宿主={d.real}")
+        print(f"        真实副本应执行: python fuyang.py ctl ack {d.name} \"<宿主备注>\"")
+    if not waiting:
+        print("  (无)")
+    print("--- 对账问题 ---")
+    for p in problems or ["  (无)"]:
+        print("  ! " + p if problems else p)
+    if problems:
+        print("  → 人工修复: python fuyang.py ctl repair        # 带设备名=只修一台")
+    print("--- 给真实副本(worker)的指令模板 ---")
+    print("  你是福羊副本,宿主目录已收到 viral_unit.json。请:")
+    print("  1) 读它,确认 hash 与 device 字段指向你自己;")
+    print("  2) 不得自行扩散(等 C2 授权);")
+    print(f"  3) 写回执: python fuyang.py ctl ack <你的设备名> \"真收到、已就位\"")
+    print("  4) 指挥端校验: python fuyang.py ctl verify   # 漂移→非零退出码")
 
 def ctl(argv):
     """ctl:无会话控制端。每条变更指令 = 载入 state.json → 执行 → 落盘"""
@@ -636,6 +955,45 @@ def ctl(argv):
     elif cmd == "takeover":
         mutating = False
         takeover_report(fy)
+    elif cmd == "live":
+        mutating = False
+        live_manifest(fy)
+    elif cmd == "verify":
+        mutating = False
+        ok, problems, stats = fy.verify_real()
+        print(f"VERIFY {'OK' if ok else 'DRIFT'} tick={fy.tick} "
+              f"landed={stats.get('landed', 0)} acked={stats.get('acked', 0)} "
+              f"pending={stats.get('pending', 0)} unbound={stats.get('unbound', 0)}")
+        for p in problems:
+            print("  ! " + p)
+        if not ok:
+            print("  → 修: python fuyang.py ctl repair" +
+                  (f" {args[0]}" if args else "     # 带设备名=只修一台"))
+            raise SystemExit(1)
+    elif cmd == "repair":
+        if args and fy.devices.get(args[0]) is None:
+            print(f"FAIL:无此设备 {args[0]}")
+            raise SystemExit(1)
+        fixed = fy.repair_real(args[0] if args else "")
+        n_fail = sum(1 for x in fixed if x.startswith("FAIL:"))
+        print(f"CTL_REPAIR 修好 {len(fixed) - n_fail} 项"
+              f"{f',修不了 {n_fail} 项' if n_fail else ''}")
+        for x in fixed:
+            print("  * " + x)
+        if not fixed:
+            print("  (无漂移需修,或该设备未绑定宿主)")
+        if n_fail:
+            print("  → 修不了的项依旧计作漂移,ctl verify 仍会是红的")
+            raise SystemExit(1)
+    elif cmd == "bind":
+        n = fy.bind_real(args[0] if args else REAL_ROOT)
+        print(f"CTL_BIND n={n}/{len(fy.devices)} root={fy.real_root or '(绑定失败)'}")
+    elif cmd == "unbind":
+        fy.unbind_real()
+    elif cmd == "ack" and args:
+        note = " ".join(args[1:])
+        okk = fy.real_ack(args[0], note)
+        print(f"CTL_ACK {args[0]} {'OK' if okk else 'REJECTED'}")
     elif cmd == "step":
         for _ in range(int(args[0]) if args else 1):
             fy.step()

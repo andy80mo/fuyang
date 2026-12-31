@@ -1,11 +1,18 @@
 # -*- coding: utf-8 -*-
-"""福羊压力测试:200 tick 疯狂随机操作,逐 tick 验证五条可控性不变量(含孪生)"""
+"""福羊压力测试:200 tick 疯狂随机操作,逐 tick 验证六条可控性不变量
+
+用法:
+  python stress.py 200            # 纯模拟
+  python stress.py 200 --real     # 真实传播模式:绑到临时宿主目录,逐 tick 对账磁盘⇔状态
+"""
+import os
 import random
 import sys
+import tempfile
 from fuyang import (Fuyang, make_fuyang, ST_CLEAN, ST_DORMANT,
                     ST_CONTROL, ST_CLEANSED, SEED, VIRUS_HASH, INST_AWAKE)
 
-def invariants(fy):
+def invariants(fy, check_real=True):
     violations = []
     ctrl = [d for d in fy.devices.values() if d.state == ST_CONTROL]
     # 不变量①:受控数不超过 budget(含种子)
@@ -33,17 +40,29 @@ def invariants(fy):
             violations.append(f"{d.name} 覆盖但无hash")
         if d.state == ST_CLEAN and d.copy_hash:
             violations.append(f"{d.name} 未感染但残留hash")
+    # 不变量⑥:磁盘⇔状态一致(真实传播层——声称落地就必须真有文件,
+    #           未感染就必须真没文件;回执标志也要跟 ack.json 对得上)
+    if check_real and fy.real_root:
+        ok, problems, _ = fy.verify_real()
+        if not ok:
+            violations.extend(f"磁盘漂移: {p}" for p in problems)
     return violations
 
-def stress(ticks=200, seed=7):
+def stress(ticks=200, seed=7, real_root=None):
     random.seed(seed)
     fy = make_fuyang(cover=False)
+    if real_root:
+        fy.bind_real(real_root)                    # 真实传播模式:设备各占一个宿主目录
     fy.unit.twin_mode = True                      # 开启孪生互备
     fy.devices[SEED].state = ST_CONTROL
     fy.devices[SEED].copy_hash = VIRUS_HASH        # 与落地副本同一 hash,避免标签误报
     fy.devices[SEED].ttl_left = 99
     fy.controlled_count = 1                        # 种子计入受控数
     fy.install_twins(fy.devices[SEED])             # 种子装孪生
+    if real_root:
+        # 种子是直接改状态感染的(绕过通道),所以真实层要补落一份,
+        # 否则磁盘就是落后的 —— 这正是不变量⑥要抓的那类漂移
+        fy.real_land(fy.devices[SEED], "压测开局", "种子落地")
     fy.spread_order(SEED, fy.devices[SEED].neighbors)   # 首发两级
 
     total_orders = total_rejected = 0
@@ -79,24 +98,44 @@ def stress(ticks=200, seed=7):
         v = invariants(fy)
         if v:
             fails.append((t, v))
+        elif real_root and t % 50 == 0:
+            # 周期性抽一份磁盘快照:真文件确实在长(不是全在内存里假活)
+            n_files = sum(1 for d in fy.devices.values()
+                          if d.real and os.path.exists(os.path.join(d.real, "viral_unit.json")))
+            if n_files:
+                print(f"    [t={t:03d}] 磁盘副本实存 {n_files} 份")
         cov = sum(1 for d in fy.devices.values() if d.state != ST_CLEAN)
         ctrl = sum(1 for d in fy.devices.values() if d.state == ST_CONTROL)
         peak_cov = max(peak_cov, cov)
         peak_ctrl = max(peak_ctrl, ctrl)
 
     print("=" * 60)
-    print(f"  福羊压力测试: {ticks} tick, {total_orders} 条指令, {total_rejected} 条被拒/空放")
+    mode = f"真实传播(宿主根={fy.real_root})" if real_root else "纯模拟"
+    print(f"  福羊压力测试[{mode}]: {ticks} tick, {total_orders} 条指令, {total_rejected} 条被拒/空放")
     print(f"  峰值覆盖 {peak_cov}/8 台, 峰值受控 {peak_ctrl} 台 (上限 {fy.unit.max_devices})")
     if fails:
         print(f"  不变量违反 {len(fails)} 次:")
         for t, v in fails[:10]:
             print(f"    t={t}: {v}")
     else:
-        print("  不变量 0 违反: 受控不超限 / 副本唯一 / 计数一致 / 孪生单醒+限次 / 覆盖⇔哈希")
+        print("  不变量 0 违反: 受控不超限 / 副本唯一 / 计数一致 / 孪生单醒+限次"
+              " / 覆盖⇔哈希 / 磁盘⇔状态")
     print("=" * 60)
     return len(fails) == 0
 
 if __name__ == "__main__":
-    n = int(sys.argv[1]) if len(sys.argv) > 1 else 200
-    ok = stress(n)
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    n = int(args[0]) if args else 200
+    real = "--real" in sys.argv
+    seed = 7
+    for a in args[1:]:
+        if a.isdigit():
+            seed = int(a)
+    ok = None
+    if real:
+        with tempfile.TemporaryDirectory(prefix="fuyang_stress_") as tmp:
+            ok = stress(n, seed, real_root=tmp)
+    else:
+        ok = stress(n, seed)
+    print("STRESS_PASS" if ok else "STRESS_FAIL")
     sys.exit(0 if ok else 1)
