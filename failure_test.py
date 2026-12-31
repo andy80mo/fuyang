@@ -14,6 +14,8 @@
 场景J 只读目录:能造出来就验,平台造不出来就诚实标 SKIP(不假装测过)
 场景K 人工修复:缺副本/残留副本两个方向都真修好;修不了就报 FAIL;拓扑外设备拒绝
 场景L 哈希记账(不变量⑤):感染却无哈希/未感染却留脏哈希都要被对账拓出来且 repair 抹正
+场景M 并发写:两控制端基于同一旧状态落盘 → revision 递增且覆盖式踩人被审计拓出来
+场景N 未绑定期清理:纯模拟设备被清理时哈希记账跟着清 → 事后绑定对账直接一致(冒烟 flaky 根因)
 """
 import json
 import os
@@ -329,6 +331,45 @@ def main():
              and dev_l.copy_hash == "",
              f"before={problems_l4} fixed={fixed_l4} after={problems_l5}")
         shutil.rmtree(tmp10, ignore_errors=True)
+        # ---- 场景M:两控制端并发写 state.json,踩人必须被审计拓出来 ----
+        fy_m0 = fuyang._new_network()
+        fuyang.save_state(fy_m0)
+        assert json.load(open(fuyang.STATE_FILE, encoding="utf-8"))["revision"] == 1
+        fy_ma = fuyang.load_state()
+        fy_mb = fuyang.load_state()          # 两个控制端各自载入同一份旧状态
+        fy_ma.tick += 1
+        fuyang.save_state(fy_ma)             # A 先落盘
+        fy_mb.tick += 1
+        fuyang.save_state(fy_mb)             # B 再落盘:踩掉 A 的变更
+        doc_m = json.load(open(fuyang.STATE_FILE, encoding="utf-8"))
+        audit_m = [str(a) for a in doc_m["c2"]["audit"]]
+        note("M 并发写:基于旧状态覆盖 → revision 递增且审计拓出「并发写警告」",
+             doc_m["revision"] == 3
+             and any("并发写警告" in a for a in audit_m),
+             f"rev={doc_m['revision']} warn={[a for a in audit_m if '并发' in a]}")
+        fy_mc = fuyang.load_state()
+        note("M 并发写:重新载入后顺序写不误报",
+             fy_mc.loaded_rev == doc_m["revision"]
+             and not os.path.exists(fuyang.STATE_FILE + ".lock"),
+             f"loaded_rev={fy_mc.loaded_rev}")
+        # ---- 场景N:未绑定期被清理 → 哈希记账必须跟着清(gui 冒烟 flaky 的根因) ----
+        # 时间线复现:未绑定时落地拿到哈希 → 未绑定时被清理(旧版 real_unland
+        # 因 d.real 为空直接返回、漏清哈希) → 绑定后对账才爆「已清理却留脏哈希」。
+        fy_n = fuyang._new_network()
+        fy_n.spread_order("S", ["A"])               # 纯模拟落地,拿到哈希
+        dev_n = fy_n.devices["A"]
+        assert dev_n.state == ST_DORMANT and dev_n.copy_hash, "前置:未绑定落地应有哈希"
+        dev_n.state = fuyang.ST_CLEANSED            # 清理事件:先改状态再卸载(同主循环)
+        fy_n.real_unland(dev_n, "被清理(杀软)")
+        note("N 未绑定:纯模拟期被清理 → 哈希记账跟着清",
+             dev_n.copy_hash == "", f"hash={dev_n.copy_hash!r}")
+        tmp11 = tempfile.mkdtemp(prefix="fuyang_fail11_")
+        fy_n.bind_real(tmp11)
+        ok_n, problems_n, _ = fy_n.verify_real()
+        note("N 未绑定:清理后再绑定 → 对账直接一致(脏账不事后爆)",
+             ok_n and not any(p.startswith("A ") for p in problems_n),
+             f"problems={problems_n}")
+        shutil.rmtree(tmp11, ignore_errors=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

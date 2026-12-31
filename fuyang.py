@@ -168,6 +168,8 @@ class Fuyang:
         self.carrier_infected = False  # 载体是否已携带副本
         self.watchdog_next = unit.watchdog_interval   # 下次看门狗巡检(带抖动)
         self.real_root = ""            # 真实宿主根目录(空=纯模拟)
+        self.loaded_rev = 0            # 载入时 state.json 的 revision(并发写检测用)
+        self.fresh = True              # 新局(ctl new):不继承旧 revision,不报并发警告
 
     # ---------- 指令(全部要求鉴权;未签名指令一律拒绝) ----------
     def authorize(self, name: str, signed: bool = True, renew: bool = False):
@@ -370,6 +372,10 @@ class Fuyang:
         """真实卸载:TTL 自毁/被清理 → 删磁盘副本与回执。
         删不掉就诚实上报(verify 会抓到这条漂移),不假装清干净了。"""
         if not d.real:
+            # 纯模拟无磁盘可删,但哈希记账照样得清 —— 不变量⑤讲的是
+            # 「记账⇄感染状态」,不是「记账⇄磁盘」。曾因此漏:未绑定期间
+            # 被清理的设备留下脏哈希,绑定后对账才爆(gui 冒烟 flaky 的根因)。
+            d.copy_hash = ""
             return True
         stuck = ""
         for fn in (UNIT_FILE, ACK_FILE):
@@ -738,8 +744,45 @@ def _new_network() -> Fuyang:
 # 任何脚本、桌面 GUI 都能读它/写它 → 会话删了,控制端还在。
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 
+def _acquire_state_lock(timeout: float = 3.0) -> bool:
+    """排他锁(O_EXCL 锁文件)。拿到返回 True;超时返回 False(调用方诚实降级)。
+    锁主崩溃不留死锁:锁龄超 10 秒视为陈旧,抢过来。"""
+    lock = STATE_FILE + ".lock"
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                if time.monotonic() - os.path.getmtime(lock) > 10:
+                    os.remove(lock)
+                    continue
+            except OSError:
+                continue
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.03)
+
 def save_state(fy: "Fuyang"):
     """全网 + C2 状态落盘(原子替换,防写一半崩溃留半个文件)"""
+    # 并发两道门(必须在构建 data 之前:告警要能随当次落盘进审计):
+    # ①锁文件防两个进程同时写;②revision 检测覆盖式踩人。
+    # 锁超时也不假装:照写(pid 唯一 tmp 仍原子),但审计记一笔。
+    got_lock = _acquire_state_lock()
+    if not got_lock:
+        fy.c2.log(fy.tick, "state.json 锁等待超时:仍落盘(pid 唯一 tmp 原子替换),并发写按 last-write-wins")
+    base_rev = 0
+    if not fy.fresh and os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                base_rev = json.load(f).get("revision", 0)
+        except (OSError, ValueError):
+            pass
+    if not fy.fresh and base_rev > fy.loaded_rev:
+        fy.c2.log(fy.tick, f"并发写警告: 本次基于 rev={fy.loaded_rev} 的旧状态,"
+                          f"文件已到 rev={base_rev},覆盖将踩掉对方未落盘的变更")
     data = {
         "version": 1,
         "tick": fy.tick,
@@ -770,10 +813,18 @@ def save_state(fy: "Fuyang"):
             "twins": [{"cover": t.cover, "state": t.state, "takeover_at": t.takeover_at}
                       for t in d.twins],
         }
-    tmp = STATE_FILE + ".tmp"
+    data["revision"] = base_rev + 1
+    tmp = f"{STATE_FILE}.tmp{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
     os.replace(tmp, STATE_FILE)
+    fy.loaded_rev = data["revision"]
+    fy.fresh = False
+    if got_lock:
+        try:
+            os.remove(STATE_FILE + ".lock")
+        except OSError:
+            pass
 
 def load_state():
     """从 state.json 重建模拟器;无状态文件返回 None"""
@@ -805,6 +856,8 @@ def load_state():
     fy.carrier_infected = data["carrier_infected"]
     fy.watchdog_next = data["watchdog_next"]
     fy.real_root = data.get("real_root", "")
+    fy.loaded_rev = data.get("revision", 0)
+    fy.fresh = False
     return fy
 
 CTL_HELP = """ctl —— 无会话控制端(状态在 state.json,任何会话/脚本可接管)

@@ -12,4 +12,4 @@ hosts/
 # 临时取证/调试产物
 _*.py
 _*.log
-_*.bat
+_*.batstate.json.lock 
