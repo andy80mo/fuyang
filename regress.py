@@ -7,6 +7,7 @@
   GUI       gui.py --smoke
   失效取证  failure_test.py(进程内注入失效,验返回值与审计留痕)
   活体取证  evidence_live.py(真 CLI 子进程,验人照文档敲命令的输出与退出码)
+  跨机取证  evidence_ssh.py(真 ssh.exe ⇄ paramiko sshd,验协议层与死链路报红)
 
 用法: python regress.py            # 跑全部
       python regress.py --quick    # 跳过压测,只跑演示与两套取证
@@ -35,6 +36,7 @@ JOBS += [
     ("gui_smoke", ["python", "gui.py", "--smoke"]),
     ("failure_evidence", ["python", "failure_test.py"]),
     ("live_evidence", ["python", "evidence_live.py"]),
+    ("ssh_evidence", ["python", "evidence_ssh.py"]),
 ]
 
 codes = []

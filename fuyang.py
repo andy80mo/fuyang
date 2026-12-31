@@ -74,6 +74,15 @@ def shq(s: str) -> str:
     """POSIX 单引号包裹(防路径里空格/特殊字符被壳吃掉)"""
     return "'" + s.replace("'", "'\\''") + "'"
 
+def ssh_target(spec: str) -> list:
+    """user@host[:port] → ssh 目标参数。Windows OpenSSH 不认 [user@host]:port,
+    只认分开的 -p;所以端口在这里拆,拼成 [..., '-p', port, host]。
+    不带端口就原样返回(纯 user@host / host)。"""
+    host, sep, port = spec.rpartition(":")
+    if sep and host and port.isdigit() and ("@" in spec or ":" not in host):
+        return ["-p", port, host]
+    return [spec]
+
 # ---- 伪装层(原理③):宿主看到的是伪装版,指挥端看到的是真相 ----
 # 两层可见性:对外伪装(混入正常流量),对内诚实(审计全真)
 STEALTH_MAP = [
@@ -375,8 +384,9 @@ class Fuyang:
         诚实失效:ssh 不通/命令非零/超时 → (False, 原因),不假装成功。"""
         # stdin 给字节、stdout 收字节:Windows 文本通道会把 \n 折成 \r\n,JSON 会碎;
         # 字节通道保真 —— 真 ssh 的管道本来就是字节透传。
-        base = ssh_base() + ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-                             d.host_spec, remote_cmd]
+        base = (ssh_base() + ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+                              "-o", "ConnectTimeout=5"]
+                + ssh_target(d.host_spec) + [remote_cmd])
         try:
             r = subprocess.run(base, input=stdin_text.encode("utf-8"),
                                capture_output=True, timeout=20)

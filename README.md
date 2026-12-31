@@ -1,9 +1,11 @@
 # 福羊 (FUYANG) — 病毒式代理试验品 v0.3.0
 
 《病毒式代理设计.md》的可运行最小原型:一个 8 台设备组成的网络(种子 S + A~H),
-验证"病毒式扩张 + 全程可控"能否同时成立。
+验证"病毒式扩张 + 全程可控"能否同时成立。设计文档随仓库附带(`病毒式代理设计.md`),
+与工作副本 D:\jcode\病毒式代理设计.md 同步。
 v0.2.1:控制端外化 —— 状态落盘 state.json,技能(`ctl`)与桌面 GUI 两条控制通道可互相接管。
 v0.3.0:真实传播 —— 设备绑真实宿主目录,落地=真写文件,回执=真落 ack.json,`ctl verify` 对账磁盘⇄状态。
+v0.3.3:真 sshd 活体取证 —— 本机 paramiko sshd + 真 ssh.exe 全协议链路取证,修掉断开竞态假失败。
 
 ## 运行
 
@@ -90,7 +92,8 @@ python fuyang.py ctl unbind           # 解绑回纯模拟(磁盘文件保留)
 - **对账** `ctl verify`:状态称感染⇔磁盘有副本;回执标志⇔有 ack.json;hash 必须等于 VIRUS_HASH、device 指向自己(否则「串台」);多出的宿主目录报「野副本」。**不变量⑤:哈希记账与感染状态同生死** —— 感染却无哈希/未感染却留脏哈希也算漂移。有漂移退出码 1。压测新增不变量⑥(磁盘⇄状态一致),由 `stress.py` 校验。
   **未绑定 ≠ 漂移**:绑不上的设备只计入 `unbound` 计数(`ctl live` 列出是哪几台),不钉红整次对账 —— 红只留给真的账实不符。
 - **活体取证** `python evidence_live.py`:真起 `ctl` 子进程走完整人机链路(new→bind→spread→verify→删副本→漂移+修复提示→repair→恢复→直接改 state.json 造反向漂移→repair→拓扑外设备拒绝),18 项断言验的是输出+退出码而不是对象返回值。与 failure_test 分工:后者验对象层,前者验人机接口层。
-- **全量回归** `python regress.py`(或 `--quick`):压测 5 真实种子+3 纯模拟种子、chan/twin/demo/demo naked、`gui.py --smoke`、failure_test、evidence_live 全跑一遍,任何一项非 0 打 `SOMETHING_RED` 并附 stderr 尾巴。全绿打 `ALL_GREEN`。
+- **真 sshd 活体取证** `python evidence_ssh.py`(v0.3.3):本机用 paramiko 起真 sshd(`ssh_server.py`),让真 `ssh.exe` 子进程走完整协议链路(握手/公钥真验签/exec 通道/字节透传/退出码回传),7 条断言:绑定→传播→对账→回执→杀 sshd 立刻诚实报失败→复活后 repair 恢复一致→副本内容往返后仍正确。修掉的 flaky 根因:服务端发完退出码立刻关 socket → Windows RST → 客户端断开阶段报 rc=255 假失败(命令其实成功);修法是先等客户端断开完再关。paramiko 探不出来诚实 SKIP。三层取证分工:failure_test 验语义(桩)、evidence_live 验人机接口、evidence_ssh 验协议。
+- **全量回归** `python regress.py`(或 `--quick`):压测 5 真实种子+3 纯模拟种子、chan/twin/demo/demo naked、`gui.py --smoke`、failure_test、evidence_live、evidence_ssh 全跑一遍,任何一项非 0 打 `SOMETHING_RED` 并附 stderr 尾巴。全绿打 `ALL_GREEN`。
 - **人工修复** `ctl repair [设备]`:报红之后必须修得回来。缺副本→重新落地补落;残留副本→删掉;脏哈希记账→抹正;宿主目录被整个删掉→诚实报 `FAIL:` 且对账仍红(不假装修好);拓扑外设备名→拒绝 exit 1。修没修好由下一次 `ctl verify` 说了算,命令自己不宣布胜利。GUI 对应「修漂移」按钮(先展示漂移清单要确认,修完自动对账)。
 - **持久化**:state.json 新增顶层 `real_root`、每设备 `real`/`pending_ack`;旧状态文件缺字段按默认值读,向后兼容。
 

@@ -13,3 +13,4 @@ hosts/
 _*.py
 _*.log
 _*.batstate.json.lock 
+_commit_msg.txt 
