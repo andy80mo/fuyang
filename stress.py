@@ -27,6 +27,12 @@ def invariants(fy):
                 violations.append(f"{d.name} 双醒: {[i.cover for i in d.twins if i.state == INST_AWAKE]}")
             if d.resurrections > fy.unit.max_resurrects:
                 violations.append(f"{d.name} 互救超预算: {d.resurrections} > {fy.unit.max_resurrects}")
+    # 不变量⑤:覆盖⇔哈希一致(三通道落地都不得漏写/残留哈希)
+    for d in fy.devices.values():
+        if d.state in (ST_DORMANT, ST_CONTROL) and not d.copy_hash:
+            violations.append(f"{d.name} 覆盖但无hash")
+        if d.state == ST_CLEAN and d.copy_hash:
+            violations.append(f"{d.name} 未感染但残留hash")
     return violations
 
 def stress(ticks=200, seed=7):
@@ -86,7 +92,7 @@ def stress(ticks=200, seed=7):
         for t, v in fails[:10]:
             print(f"    t={t}: {v}")
     else:
-        print("  不变量 0 违反: 受控不超限 / 副本唯一 / 计数一致 / 孪生单醒+互救限次")
+        print("  不变量 0 违反: 受控不超限 / 副本唯一 / 计数一致 / 孪生单醒+限次 / 覆盖⇔哈希")
     print("=" * 60)
     return len(fails) == 0
 

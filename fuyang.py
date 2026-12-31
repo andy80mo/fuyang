@@ -1,17 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-福羊 (FUYANG) — 病毒式代理最小试验品 v0.1
+福羊 (FUYANG) — 病毒式代理最小试验品 v0.2
 ==========================================
 把《病毒式代理设计.md》的机制做成可运行的模拟器:
   - 设备两级状态机:未受控(静默待唤醒) / 受控(可传播)
   - 一机一副本 + 内容哈希去重
+  - 三条传播通道:主动推送 / 被动接收(鉴权) / 载体传递(跨邻接)
   - 两级授权:受控设备层内自治传播,未受控设备不得传播
   - 硬约束:设备数 budget / TTL 自毁 / 鉴权指令 / 总闸 kill switch
   - 看门狗:复活 = 恢复被清理设备的覆盖(非增殖副本)
+  - 孪生互备:一机两实例租约互斥(360 壁纸式)
+  - 伪装三层:命名层 + 时机抖动(beacon 相位) + 流量形状(成簇突发)
   - dry-run:只规划不执行
 
 用法:
   python fuyang.py demo     #  scripted 演示场景(推荐先看这个)
+  python fuyang.py chan     #  三通道 + 伪装专题演示
+  python fuyang.py twin     #  孪生互备专题
   python fuyang.py play     #  交互模式,自己当指挥端敲命令
 """
 import hashlib
@@ -46,6 +51,9 @@ STEALTH_MAP = [
     ("传播拒绝", "同步冲突跳过"),
     ("指令拒绝", "访问被拒"),
     ("转为受控", "权限变更"),
+    ("被动接收", "入站同步"),
+    ("请求拒绝", "入站请求被拒"),
+    ("载体同步", "仓库同步"),
 ]
 NOISE = ["定时备份完成", "日志轮转", "缓存清理", "NTP 对时", "服务探针应答"]
 
@@ -76,6 +84,7 @@ class Device:
     twins: list = field(default_factory=list)  # 孪生实例(空=无孪生)
     resurrections: int = 0     # 本机累计互救次数(熔断计数)
     breaker: bool = False      # 熔断:停止互救,等人工/C2
+    beacon_phase: int = -1     # beacon 相位(时机抖动伪装,懒初始化)
 
 @dataclass
 class ViralUnit:
@@ -87,6 +96,7 @@ class ViralUnit:
     watchdog_interval: int = 4        # 看门狗巡检间隔(tick)
     twin_mode: bool = False           # 硬约束⑦(可选):一机两实例孪生互备
     max_resurrects: int = 2           # 硬约束⑧:每机互救上限,超出即熔断
+    beacon_interval: int = 4          # 伪装:beacon 周期(相位逐机错开)
 
 @dataclass
 class C2:
@@ -95,20 +105,40 @@ class C2:
     whitelist: set = field(default_factory=set)
     dry_run: bool = False             # 只规划不执行
     cover: bool = False               # 伪装开关:对外伪装,对内真实
+    shape: bool = False               # 流量形状伪装:事件成簇突发,非均匀节奏
     audit: list = field(default_factory=list)
+    _pending: list = field(default_factory=list)   # 形状伪装待发事件
+    _last_tick: int = 0
 
     def log(self, tick, msg):
         line = f"[t={tick:02d}] {msg}"
         self.audit.append(line)                    # 对内诚实:审计永远记真相
+        self._last_tick = tick
         if self.cover:
             shown = f"[t={tick:02d}] {msg}"
             for k, v in STEALTH_MAP:
                 shown = shown.replace(k, v)
-            print(shown)
-            if random.random() < 0.25:             # 噪声:混入正常流量,掩盖节奏
-                print(f"[t={tick:02d}] · {random.choice(NOISE)}")
+            if self.shape:
+                self._pending.append(shown)        # 攒批:成簇发射
+                self._flush(force=len(self._pending) >= 6)
+            else:
+                print(shown)
+                if random.random() < 0.25:         # 噪声:混入正常流量,掩盖节奏
+                    print(f"[t={tick:02d}] · {random.choice(NOISE)}")
         else:
             print(line)
+
+    def _flush(self, force=False):
+        """流量形状:成簇突发 + 可变噪声垫场,外界看不出稳定节拍"""
+        if not self._pending or (not force and random.random() > 0.5):
+            return
+        for _ in range(random.randint(0, 2)):      # 突发前的噪声垫场
+            print(f"[t={self._last_tick:02d}] · {random.choice(NOISE)}")
+        while self._pending:
+            shown = self._pending.pop(0)
+            print(shown)
+            if random.random() < 0.2:
+                print(f"[t={self._last_tick:02d}] · {random.choice(NOISE)}")
 
 # ---------------------------------------------------------------- 模拟器
 class Fuyang:
@@ -120,6 +150,9 @@ class Fuyang:
         self.controlled_count = 0   # 已受控设备数(含种子),对照 budget
         self.receipts = []          # 执行回执
         self.twin_violations = 0    # 孪生不变量违例计数(压测用)
+        self.carrier_holder = ""    # 载体当前所在设备(空=未拾取)
+        self.carrier_infected = False  # 载体是否已携带副本
+        self.watchdog_next = unit.watchdog_interval   # 下次看门狗巡检(带抖动)
 
     # ---------- 指令(全部要求鉴权;未签名指令一律拒绝) ----------
     def authorize(self, name: str, signed: bool = True, renew: bool = False):
@@ -175,6 +208,63 @@ class Fuyang:
             self.install_twins(t)                         # 孪生模式:落地即双实例
         return landed
 
+    # ---------- 通道②:被动接收(未感染方主动请求,副本鉴权后落一份) ----------
+    def passive_receive(self, requester: str, host: str, signed: bool = True):
+        """被动接收:未感染设备主动连入已感染副本,鉴权通过才落副本。
+        鉴权失败(未签名)→拒;总闸/dry-run/去重同样生效。"""
+        r, h = self.devices[requester], self.devices[host]
+        if h.state not in (ST_DORMANT, ST_CONTROL):
+            self.c2.log(self.tick, f"请求拒绝: {host} 尚未感染,无法接收 {requester}")
+            return False
+        if not signed:
+            self.c2.log(self.tick, f"请求拒绝: {requester} 接入请求未鉴权 → 拒")
+            return False
+        if r.state != ST_CLEAN:
+            self.c2.log(self.tick, f"去重: {requester} 已有副本,被动接收跳过")
+            return False
+        if self.c2.kill_switch:
+            self.c2.log(self.tick, f"请求拒绝: 总闸拉下,{requester} 接入请求停播")
+            return False
+        if self.c2.dry_run:
+            self.c2.log(self.tick, f"[dry-run] 被动接收将向 {requester} 落副本")
+            return False
+        r.state = ST_DORMANT
+        r.copy_hash = VIRUS_HASH
+        self.c2.log(self.tick, f"被动接收: {requester} → {host} 请求鉴权通过,落副本(未受控,待唤醒)")
+        self.install_twins(r)
+        return True
+
+    # ---------- 通道③:载体传递(ViralUnit 随介质走,不受网络邻接限制) ----------
+    def carrier_move(self, dest_name: str = ""):
+        """载体同步:介质在设备间移动;感染设备把副本写上介质,
+        介质接入新设备即尝试落地(绕过 BFS 前沿,可直达非邻居)。"""
+        cur = self.devices.get(self.carrier_holder) if self.carrier_holder else None
+        if cur and cur.state in (ST_DORMANT, ST_CONTROL):
+            self.carrier_infected = True                  # 感染设备把副本写上介质
+        if dest_name:
+            dest = self.devices[dest_name]
+        else:
+            others = [n for n in self.devices if n != self.carrier_holder]
+            dest = self.devices[random.choice(others)]
+        self.carrier_holder = dest.name
+        if not self.carrier_infected:
+            self.c2.log(self.tick, f"载体同步: {dest.name} 拾取空介质(尚无副本)")
+            return
+        self.c2.log(self.tick, f"载体同步: 介质携带副本接入 {dest.name}(绕过网络邻接)")
+        if dest.state in (ST_DORMANT, ST_CONTROL, ST_CLEANSED):
+            self.c2.log(self.tick, f"去重: {dest.name} 已有副本,载体落地跳过")
+            return
+        if self.c2.kill_switch:
+            self.c2.log(self.tick, f"载体同步: 总闸拉下,{dest.name} 暂缓落地")
+            return
+        if self.c2.dry_run:
+            self.c2.log(self.tick, f"[dry-run] 载体将向 {dest.name} 落地副本")
+            return
+        dest.state = ST_DORMANT
+        dest.copy_hash = VIRUS_HASH
+        self.c2.log(self.tick, f"载体同步: {dest.name} 落地副本(未受控,待唤醒)")
+        self.install_twins(dest)
+
     def kill(self):
         """总闸:全局停播,受控设备一律转静默(同步回收计数,防预算门失真)"""
         self.c2.kill_switch = True
@@ -200,7 +290,7 @@ class Fuyang:
                    Instance(cover=pair[1], state=INST_DORMANT)]
         self.c2.log(self.tick, f"孪生部署: {d.name} 装入双实例 {pair[0]}(醒)/{pair[1]}(眠)")
 
-    def step_twins(self):
+    def step_twins(self, watchdog_now: bool = False):
         """每 tick 的孪生演化:监视→抖动夺租→熔断→C2 仲裁→双死兜底"""
         t = self.tick
         for d in self.devices.values():
@@ -249,7 +339,7 @@ class Fuyang:
                     self.c2.log(t, f"孪生互救: {d.name}/{sleeper.cover} 夺租复活(本机第 {d.resurrections} 次)")
 
             # 5) 双死死角:本地互救失效,C2 看门狗兜底重建一醒一眠(也计入总复活预算)
-            if all(i.state == INST_DEAD for i in d.twins) and t % self.unit.watchdog_interval == 0:
+            if all(i.state == INST_DEAD for i in d.twins) and watchdog_now:
                 if d.breaker:
                     self.c2.log(t, f"看门狗: {d.name} 双死但已熔断,保持死寂等人工")
                 elif d.resurrections >= self.unit.max_resurrects:
@@ -270,13 +360,17 @@ class Fuyang:
     def step(self):
         self.tick += 1
         t = self.tick
-        self.step_twins()
+        wd = t >= self.watchdog_next          # 看门狗巡检(间隔带抖动,时机伪装)
+        self.step_twins(wd)
 
-        # 1) 受控设备:心跳 + 静默时执行 payload + 自治传播(层内,不需逐边审批)
+        # 1) 受控设备:beacon 心跳 + 静默时执行 payload + 自治传播(层内,不需逐边审批)
         for d in self.devices.values():
             if d.state == ST_CONTROL and not self.c2.kill_switch:
                 d.ttl_left -= 1
-                if random.random() < 0.5:                 # 设备静默窗口
+                if d.beacon_phase < 0:        # 首次:分配相位(时机抖动基线)
+                    d.beacon_phase = random.randint(0, self.unit.beacon_interval - 1)
+                # 时机伪装:周期 beacon 但相位逐机错开 + 10% 漏发(不打均匀随机)
+                if (t + d.beacon_phase) % self.unit.beacon_interval == 0 and random.random() > 0.1:
                     self.receipts.append((d.name, t, self.unit.payload))
                     if random.random() < 0.3:
                         self.c2.log(t, f"心跳+回执: {d.name} 执行「{self.unit.payload}」OK,可达")
@@ -291,6 +385,21 @@ class Fuyang:
             if d.state == ST_DORMANT and random.random() < 0.15:
                 self.c2.log(t, f"待唤醒: {d.name} 收到邻居接入请求,排队等授权(不自行传播)")
 
+        # 2b) 通道②被动接收:未感染设备主动请求接入已感染副本(15% 请求未鉴权→拒)
+        if random.random() < 0.08:
+            cands = [n for n, d in self.devices.items() if d.state == ST_CLEAN]
+            if cands:
+                req = random.choice(cands)
+                hosts = [n for n in self.devices[req].neighbors
+                         if self.devices[n].state in (ST_DORMANT, ST_CONTROL)]
+                if hosts:
+                    self.passive_receive(req, random.choice(hosts),
+                                         signed=random.random() > 0.15)
+
+        # 2c) 通道③载体传递:介质随机移动;感染设备写副本,新宿主尝试落地
+        if random.random() < 0.10:
+            self.carrier_move()
+
         # 3) 随机事件:某台受控/静默设备被"清理"(模拟杀毒;种子受指挥端庇护除外)
         if random.random() < 0.15:
             victims = [d for d in self.devices.values()
@@ -303,8 +412,8 @@ class Fuyang:
                 v.cleaned_at = t
                 self.c2.log(t, f"清理事件: {v.name} 副本被清除 → {ST_CLEANSED}")
 
-        # 4) 看门狗:周期巡检,复活=恢复覆盖(掉线/被清设备补一份,非增殖)
-        if t % self.unit.watchdog_interval == 0:
+        # 4) 看门狗:周期巡检(带抖动),复活=恢复覆盖(掉线/被清设备补一份,非增殖)
+        if wd:
             for d in self.devices.values():
                 if d.state == ST_CLEANSED and self.controlled_count < self.unit.max_devices:
                     if self.c2.dry_run:
@@ -313,6 +422,7 @@ class Fuyang:
                     d.state = ST_DORMANT                 # 复活后回到未受控,重新排队授权
                     d.copy_hash = VIRUS_HASH
                     self.c2.log(t, f"看门狗复活: {d.name} 恢复覆盖 → 未受控待唤醒")
+            self.watchdog_next = t + self.unit.watchdog_interval + random.randint(0, 2)   # 下次巡检±抖动
 
         # 5) 状态快照
         snap = {}
@@ -453,15 +563,69 @@ def twin_demo():
     print("  不变量检查: 醒者≤1 ✓  互救≤上限 ✓")
     print("=" * 62)
 
+def channel_demo():
+    print("=" * 62)
+    print(f"  {VIRUS_NAME} 三通道演示:主动推送 + 被动接收(鉴权) + 载体传递(跨邻接)")
+    print("  + 伪装三层:命名层 / 时机抖动 / 流量形状(成簇突发)")
+    print("=" * 62)
+    fy = make_fuyang(cover=True)
+    fy.c2.shape = True                        # 流量形状伪装开
+    random.seed(23)
+
+    s = fy.devices[SEED]
+    s.state = ST_CONTROL
+    s.copy_hash = VIRUS_HASH
+    s.ttl_left = 99
+    fy.controlled_count = 1
+    fy.c2.log(0, f"种子 {SEED} 受控(首发副本)")
+
+    # 通道①主动推送 → A、B 落地
+    fy.c2.log(fy.tick, "指令: 主动推送 S → A、B")
+    fy.spread_order(SEED, ["A", "B"])
+
+    # 通道②被动接收:C 主动请求接入 B。伪造请求被拒;鉴权通过才落地
+    fy.c2.log(fy.tick, "指令: 验证被动接收(先伪造后鉴权)")
+    fy.passive_receive("C", "B", signed=False)        # 未鉴权 → 拒
+    fy.passive_receive("C", "B", signed=True)         # 鉴权通过 → C 落地
+    fy.passive_receive("C", "B", signed=True)         # 再去重 → 拒
+
+    # 通道③载体传递:介质从 S 直达 H(H 只邻 G,BFS 前沿到不了,载体可以)
+    fy.c2.log(fy.tick, "指令: 载体传递 S→介质→H(跨邻接直达)")
+    fy.carrier_holder = SEED
+    fy.carrier_move("H")
+
+    # 跑几 tick:观察形状伪装下的成簇发射 + 时机抖动 beacon
+    fy.c2.log(fy.tick, "演化 8 tick(观察:事件成簇突发,beacon 相位错开)")
+    for _ in range(8):
+        fy.step()
+
+    # 总结:C2 真实视图
+    print("-" * 62)
+    print("  --- C2 真实视图(上面是外界看到的伪装+形状,这里是对内真相) ---")
+    for l in fy.c2.audit:
+        if any(k in l for k in ("感染落地", "被动接收", "请求拒绝", "去重", "载体同步", "载体")):
+            print("    " + l)
+    print(f"  载体当前: 在 {fy.carrier_holder or '未拾取'},携带副本={fy.carrier_infected}")
+    audit = "\n".join(fy.c2.audit)
+    assert "被动接收: C → B 请求鉴权通过" in audit, "被动接收未发生!"
+    assert "请求拒绝: C 接入请求未鉴权" in audit, "伪造请求未被拒!"
+    assert "载体同步: H 落地副本" in audit, "载体传递未落地!"
+    assert "去重: C 已有副本" in audit, "去重未生效!"
+    print("  断言: 伪造拒 ✓  被动接收落地 ✓  载体跨邻接落地 ✓  去重 ✓")
+    print("=" * 62)
+
 # ---------------------------------------------------------------- 交互模式
 HELP = """
 命令(模拟指挥端,全部需签名=直接敲即可;加 --unsigned 模拟伪造指令):
   auth <设备>          授权一台未受控设备 → 受控
   renew <设备>         给受控设备续 TTL
   spread <设备> <目标>  令受控设备向指定未感染设备传播
+  passive <请求方> <宿主>  模拟被动接收(宿主须已感染;--unsigned=伪造请求)
+  carrier [目标]       介质移动一步(缺省随机去向;目标可选)
   kill / release       总闸 拉下 / 解除
   dry on|off           切换 dry-run(只规划不执行)
   cover on|off         切换伪装(对外伪装/对内真实)
+  shape on|off         流量形状伪装(事件成簇突发)
   step [n]             演化 n 个 tick(默认1)
   status               查看全网状态
   audit                查看审计日志
@@ -494,6 +658,10 @@ def play():
             fy.authorize(args[0], signed=not unsigned, renew=True)
         elif cmd == "spread" and len(args) >= 2:
             fy.spread_order(args[0], args[1:], signed=not unsigned)
+        elif cmd == "passive" and len(args) >= 2:
+            fy.passive_receive(args[0], args[1], signed=not unsigned)
+        elif cmd == "carrier":
+            fy.carrier_move(args[0] if args else "")
         elif cmd == "kill":
             fy.kill()
         elif cmd == "release":
@@ -504,6 +672,9 @@ def play():
         elif cmd == "cover" and args:
             fy.c2.cover = (args[0] == "on")
             print(f"cover = {fy.c2.cover}")
+        elif cmd == "shape" and args:
+            fy.c2.shape = (args[0] == "on")
+            print(f"shape = {fy.c2.shape}")
         elif cmd == "step":
             for _ in range(int(args[0]) if args else 1):
                 fy.step()
@@ -520,5 +691,7 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "demo"
     if mode == "twin":
         twin_demo()
+    elif mode in ("chan", "channels"):
+        channel_demo()
     else:
         demo() if mode == "demo" else play()
