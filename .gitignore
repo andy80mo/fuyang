@@ -1,0 +1,4 @@
+__pycache__/ 
+*_out.txt 
+stress_output*.txt 
+demo_output.txt
