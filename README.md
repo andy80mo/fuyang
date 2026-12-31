@@ -1,7 +1,8 @@
-# 福羊 (FUYANG) — 病毒式代理试验品 v0.2
+# 福羊 (FUYANG) — 病毒式代理试验品 v0.2.1
 
 《病毒式代理设计.md》的可运行最小原型:一个 8 台设备组成的网络(种子 S + A~H),
 验证"病毒式扩张 + 全程可控"能否同时成立。
+v0.2.1:控制端外化 —— 状态落盘 state.json,技能(`ctl`)与桌面 GUI 两条控制通道可互相接管。
 
 ## 运行
 
@@ -12,7 +13,11 @@ python fuyang.py demo     # 剧本演示(先看这个)
 python fuyang.py chan     # 三通道 + 伪装三层专题(被动接收/载体/形状)
 python fuyang.py twin     # 孪生互备专题(360壁纸式双实例)
 python fuyang.py play     # 交互模式,自己当指挥端
+python fuyang.py ctl new  # 控制端外化:状态落盘,任何会话可接管(见下)
+python gui.py             # 桌面 GUI 控制端(独立于 Jcode 会话)
 ```
+
+另有 `/fuyang` skill:任意 Jcode 会话加载后按接管流程操作(`ctl takeover` 先看报告)。
 
 ## 实现的设计机制(与设计文档逐条对应)
 
@@ -31,6 +36,7 @@ python fuyang.py play     # 交互模式,自己当指挥端
 | dry-run | 第9节 | `dry on` 只规划不执行 |
 | 伪装(三层可见性) | 第5节阶段B | 对外:伪装命名+噪声流量+时机抖动(beacon相位逐机错开+10%漏发,看门狗±2tick抖动)+流量形状(成簇突发);对内 C2 审计全真。`cover on/off`,demo 结尾附 C2 真实视图;`python fuyang.py demo naked` 对比裸奔模式;`shape on/off` 切流量形状 |
 | 孪生互备(双实例租约) | 第3节/阶段D(v0.2) | 每逻辑设备一对同 hash 实例,同一时刻只一个醒(另一个休眠);杀一 → 眠者预约 1~3 tick 抖动夺租;杀一双 → 看门狗兜底;互救限 2 次后熔断待人工。`python fuyang.py twin` 三幕验证 |
+| 控制端外化(两条控制通道) | 阶段E(v0.2.1) | 全网状态+C2 标志+审计落盘 `state.json`;`fuyang.py ctl`(任意会话接管,含 `takeover` 接管报告)与 `gui.py` 桌面控制端互为主备;`ctl fix` = 熔断后的人工仲裁入口 |
 
 ## demo 剧本里能看到什么
 
@@ -40,6 +46,17 @@ python fuyang.py play     # 交互模式,自己当指挥端
 4. 逐台授权 A、E → A 转受控后**自行**向 B 传播(层内自治)
 5. A 的 TTL 到期 → 副本**自毁**
 6. 拉下总闸 → 全部受控转静默,之后无任何传播
+
+## 控制端外化(v0.2.1)
+
+控制端不在任何会话里,而在 `state.json`。会话删了,控制端还在:
+
+- **技能控制通道**:`python fuyang.py ctl <命令>`。每条变更指令 = 载入 state.json → 执行 → 原子落盘。
+  - `ctl new` 开局;`ctl takeover` 接管报告(现状+待办+建议);`ctl status/audit` 只读查看。
+  - 其余命令与 play 模式同义:step/auth/renew/spread/passive/carrier/kill/release/dry/cover/shape/fix。
+- **GUI 控制通道**:`python gui.py`(tkinter)。设备表按状态着色,授权/续期/熔断复位/被动接收/载体/传播按钮,
+  自动演化,总闸;审计面板可切真相/伪装视图;接管报告弹窗。`--smoke` 无头冒烟。
+- 两通道读写同一 state.json,**可互相接管**(验证过:GUI 推 tick,独立 ctl 进程立即见同一状态)。
 
 ## 交互模式命令
 
@@ -58,11 +75,12 @@ status / audit / quit
 加 --unsigned 模拟伪造(未签名)指令,观察被拒绝
 ```
 
-## 已知简化(v0.2 边界)
+## 已知简化(v0.2.1 边界)
 
 - 网络是静态图,没有真实的跨设备传输;三通道用 tick 事件模拟,载体是单个共享介质对象(非多副本并行)。
 - 白名单未参与判定(只实现了签名鉴权);载体未建模写入延迟/介质丢失。
 - 随机事件(清理)概率写死,不可调参实验。
 - 时机/形状伪装是行为模拟;真实部署需对照实机流量基线验证不可区分性。
 - 孪生实例死亡概率固定 ~18%/tick,未建模共因故障(同机断电双死属看门狗兜底路径)。
+- 两条控制通道并发写 state.json 为 last-write-wins(原子替换保证不读半个文件);未做文件锁。
 - 压力测试:`python stress.py 10000`(五条不变量:受控限额/副本唯一/计数一致/孪生单醒+限次/覆盖⇔哈希;2000tick+3种子验证)。

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-福羊 (FUYANG) — 病毒式代理最小试验品 v0.2
+福羊 (FUYANG) — 病毒式代理最小试验品 v0.2.1
 ==========================================
 把《病毒式代理设计.md》的机制做成可运行的模拟器:
   - 设备两级状态机:未受控(静默待唤醒) / 受控(可传播)
@@ -12,14 +12,19 @@
   - 孪生互备:一机两实例租约互斥(360 壁纸式)
   - 伪装三层:命名层 + 时机抖动(beacon 相位) + 流量形状(成簇突发)
   - dry-run:只规划不执行
+  - 控制端外化:全网状态落盘 state.json,ctl(任意会话)/ GUI 两条控制通道互为主备
 
 用法:
   python fuyang.py demo     #  scripted 演示场景(推荐先看这个)
   python fuyang.py chan     #  三通道 + 伪装专题演示
   python fuyang.py twin     #  孪生互备专题
   python fuyang.py play     #  交互模式,自己当指挥端敲命令
+  python fuyang.py ctl ...  #  无会话控制端:状态落盘 state.json,任何会话/脚本可接管
+  python gui.py             #  桌面 GUI 控制端(独立于 Jcode 会话)
 """
 import hashlib
+import json
+import os
 import random
 import sys
 import time
@@ -280,6 +285,16 @@ class Fuyang:
         self.c2.kill_switch = False
         self.c2.log(self.tick, "总闸解除(设备仍为静默,需逐台授权)")
 
+    def fix_breaker(self, name: str) -> bool:
+        """人工/C2 仲裁:熔断复位(设计上熔断后等人工,这就是那个人工入口)"""
+        d = self.devices.get(name)
+        if d and d.breaker:
+            d.breaker = False
+            d.resurrections = 0
+            self.c2.log(self.tick, f"C2 仲裁(人工): {name} 熔断复位,互救计数清零")
+            return True
+        return False
+
     # ---------- 孪生互备(360 壁纸模式) ----------
     def install_twins(self, d: Device):
         """给设备装一对孪生实例(两个不同伪装名),默认一醒一眠"""
@@ -450,6 +465,210 @@ def make_fuyang(cover: bool = True) -> Fuyang:
     unit = ViralUnit(max_devices=6, ttl_default=5, watchdog_interval=4)
     c2 = C2(whitelist=set(), cover=cover)
     return Fuyang(unit, c2, build_network())
+
+def _new_network() -> Fuyang:
+    """标准开局:新网络 + 种子 S 受控(ttl=99)。ctl new 与 GUI 新网络共用"""
+    fy = make_fuyang()
+    fy.devices[SEED].state = ST_CONTROL
+    fy.devices[SEED].copy_hash = VIRUS_HASH
+    fy.devices[SEED].ttl_left = 99
+    fy.controlled_count = 1
+    fy.c2.log(0, f"新网络:种子 {SEED} 受控")
+    return fy
+
+# ---------------------------------------------------------------- 持久化:控制端外化
+# 控制端不再是「某个会话」,而是 state.json:任何 Jcode 会话(ctl)、
+# 任何脚本、桌面 GUI 都能读它/写它 → 会话删了,控制端还在。
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+
+def save_state(fy: "Fuyang"):
+    """全网 + C2 状态落盘(原子替换,防写一半崩溃留半个文件)"""
+    data = {
+        "version": 1,
+        "tick": fy.tick,
+        "controlled_count": fy.controlled_count,
+        "twin_violations": fy.twin_violations,
+        "carrier_holder": fy.carrier_holder,
+        "carrier_infected": fy.carrier_infected,
+        "watchdog_next": fy.watchdog_next,
+        "unit": dict(vars(fy.unit)),
+        "c2": {
+            "kill_switch": fy.c2.kill_switch,
+            "whitelist": sorted(fy.c2.whitelist),
+            "dry_run": fy.c2.dry_run,
+            "cover": fy.c2.cover,
+            "shape": fy.c2.shape,
+            "audit": fy.c2.audit[-400:],       # 审计封顶,防无限膨胀
+        },
+        "devices": {},
+    }
+    for name, d in fy.devices.items():
+        data["devices"][name] = {
+            "neighbors": d.neighbors, "state": d.state,
+            "copy_hash": d.copy_hash, "ttl_left": d.ttl_left,
+            "cleaned_at": d.cleaned_at, "resurrections": d.resurrections,
+            "breaker": d.breaker, "beacon_phase": d.beacon_phase,
+            "twins": [{"cover": t.cover, "state": t.state, "takeover_at": t.takeover_at}
+                      for t in d.twins],
+        }
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+def load_state():
+    """从 state.json 重建模拟器;无状态文件返回 None"""
+    if not os.path.exists(STATE_FILE):
+        return None
+    with open(STATE_FILE, encoding="utf-8") as f:
+        data = json.load(f)
+    unit = ViralUnit(**data["unit"])
+    c2 = C2(kill_switch=data["c2"]["kill_switch"],
+            whitelist=set(data["c2"]["whitelist"]),
+            dry_run=data["c2"]["dry_run"], cover=data["c2"]["cover"],
+            shape=data["c2"]["shape"], audit=list(data["c2"]["audit"]))
+    devices = {}
+    for name, dd in data["devices"].items():
+        devices[name] = Device(
+            name=name, neighbors=list(dd["neighbors"]), state=dd["state"],
+            copy_hash=dd["copy_hash"], ttl_left=dd["ttl_left"],
+            cleaned_at=dd["cleaned_at"], resurrections=dd["resurrections"],
+            breaker=dd["breaker"], beacon_phase=dd["beacon_phase"],
+            twins=[Instance(cover=t["cover"], state=t["state"], takeover_at=t["takeover_at"])
+                   for t in dd["twins"]],
+        )
+    fy = Fuyang(unit, c2, devices)
+    fy.tick = data["tick"]
+    fy.controlled_count = data["controlled_count"]
+    fy.twin_violations = data["twin_violations"]
+    fy.carrier_holder = data["carrier_holder"]
+    fy.carrier_infected = data["carrier_infected"]
+    fy.watchdog_next = data["watchdog_next"]
+    return fy
+
+CTL_HELP = """ctl —— 无会话控制端(状态在 state.json,任何会话/脚本可接管)
+  new                        新网络(种子 S 受控)
+  status                     全网状态
+  step [n]                   演化 n tick(缺省 1)
+  auth <设备> [--unsigned]   授权
+  renew <设备>               续 TTL
+  spread <设备> <目标…>      传播
+  passive <请求方> <宿主> [--unsigned]   被动接收
+  carrier [目标]             介质移动一步
+  kill / release             总闸
+  dry|cover|shape on|off     开关
+  fix <设备>                 人工/C2 仲裁:熔断复位
+  audit [n]                  最近 n 条审计(缺省 20)
+  takeover                   接管报告(下一步该干什么)
+"""
+
+def takeover_report(fy: "Fuyang"):
+    """接管报告:新控制端最需要的信息——现状 + 待办 + 入口命令"""
+    flags = []
+    if fy.c2.kill_switch: flags.append("总闸=停播")
+    if fy.c2.dry_run: flags.append("dry-run=开")
+    if fy.c2.cover: flags.append("伪装=开")
+    if fy.c2.shape: flags.append("流量形状=开")
+    print(f"=== 控制端接管报告(tick={fy.tick})===")
+    print("标志: " + (", ".join(flags) or "全部正常"))
+    print(f"受控: {fy.controlled_count}/{fy.unit.max_devices}(budget)")
+    carrier = fy.carrier_holder or "未拾取"
+    if fy.carrier_holder and fy.carrier_infected:
+        carrier += "(携副本)"
+    print(f"载体: {carrier}")
+    pending = []
+    print("--- 设备 ---")
+    for d in fy.devices.values():
+        line = f"  {d.name}: {d.state}"
+        if d.state == ST_CONTROL:
+            line += f" ttl={d.ttl_left}"
+            if d.ttl_left <= 2:
+                pending.append(f"{d.name} TTL 将尽({d.ttl_left}),建议 ctl renew {d.name}")
+        elif d.state == ST_DORMANT:
+            pending.append(f"{d.name} 副本已落地静默,待授权 → ctl auth {d.name}")
+        if d.breaker:
+            pending.append(f"{d.name} 熔断中,需人工仲裁 → ctl fix {d.name}")
+        if d.twins:
+            line += " 孪生=" + ",".join(f"{t.cover}:{t.state}" for t in d.twins)
+        print(line)
+    print("--- 待办 ---")
+    for p in pending or ["  (无)"]:
+        print("  * " + p if pending else p)
+    print("--- 接管入口 ---")
+    print("  python fuyang.py ctl step 1     # 演化一个 tick")
+    print("  python fuyang.py ctl audit 20   # 看最近审计")
+    print("  python gui.py                   # 或开桌面 GUI 控制端")
+
+def ctl(argv):
+    """ctl:无会话控制端。每条变更指令 = 载入 state.json → 执行 → 落盘"""
+    if not argv:
+        print(CTL_HELP)
+        return
+    cmd, args = argv[0], argv[1:]
+    unsigned = "--unsigned" in args
+    args = [a for a in args if a != "--unsigned"]
+    if cmd == "new":
+        fy = _new_network()
+        save_state(fy)
+        print(f"CTL_OK new tick=0 seed={SEED}")
+        return
+    fy = load_state()
+    if fy is None:
+        print("无状态。先运行: python fuyang.py ctl new")
+        return
+    mutating = True
+    if cmd == "status":
+        mutating = False
+        print(f"tick={fy.tick} 受控={fy.controlled_count}/{fy.unit.max_devices} "
+              f"kill={fy.c2.kill_switch} dry={fy.c2.dry_run} "
+              f"cover={fy.c2.cover} shape={fy.c2.shape}")
+        for d in fy.devices.values():
+            tw = ""
+            if d.twins:
+                tw = " 孪生=" + ",".join(f"{t.cover}:{t.state}" for t in d.twins)
+            ttl = d.ttl_left if d.state == ST_CONTROL else "-"
+            print(f"  {d.name}: {d.state} ttl={ttl} hash={d.copy_hash or '-'}{tw} breaker={d.breaker}")
+    elif cmd == "audit":
+        mutating = False
+        n = int(args[0]) if args else 20
+        for l in fy.c2.audit[-n:]:
+            print(l)
+    elif cmd == "takeover":
+        mutating = False
+        takeover_report(fy)
+    elif cmd == "step":
+        for _ in range(int(args[0]) if args else 1):
+            fy.step()
+    elif cmd == "auth" and args:
+        fy.authorize(args[0], signed=not unsigned)
+    elif cmd == "renew" and args:
+        fy.authorize(args[0], signed=not unsigned, renew=True)
+    elif cmd == "spread" and len(args) >= 2:
+        fy.spread_order(args[0], args[1:], signed=not unsigned)
+    elif cmd == "passive" and len(args) >= 2:
+        fy.passive_receive(args[0], args[1], signed=not unsigned)
+    elif cmd == "carrier":
+        fy.carrier_move(args[0] if args else "")
+    elif cmd == "kill":
+        fy.kill()
+    elif cmd == "release":
+        fy.release()
+    elif cmd in ("dry", "cover", "shape") and args:
+        setattr(fy.c2, cmd, args[0] == "on")
+        print(f"{cmd} = {args[0] == 'on'}")
+    elif cmd == "fix" and args:
+        if fy.devices.get(args[0]) is None:
+            print(f"?? 无此设备 {args[0]}")
+            return
+        if not fy.fix_breaker(args[0]):
+            print(f"{args[0]} 未熔断,无需仲裁")
+    else:
+        print("?? 见 ctl 帮助")
+        print(CTL_HELP)
+        return
+    if mutating:
+        save_state(fy)
+        print(f"CTL_OK {cmd} tick={fy.tick}")
 
 # ---------------------------------------------------------------- 演示场景
 def demo():
@@ -693,5 +912,7 @@ if __name__ == "__main__":
         twin_demo()
     elif mode in ("chan", "channels"):
         channel_demo()
+    elif mode == "ctl":
+        ctl(sys.argv[2:])
     else:
         demo() if mode == "demo" else play()

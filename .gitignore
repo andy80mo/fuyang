@@ -3,3 +3,5 @@ __pycache__/
 stress_output*.txt 
 demo_output.txt
 twin_stress*.txt
+state.json 
+gui_shot*.png 
