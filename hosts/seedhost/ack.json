@@ -1,0 +1,9 @@
+{
+  "device": "seedhost",
+  "host": "D:\\jcode\\福羊\\hosts\\seedhost",
+  "spec": "",
+  "hash": "b58fe4de",
+  "acked_at": "2027-01-01T11:14:29Z",
+  "state": "controlled",
+  "note": "real-control-loop-verified"
+}
