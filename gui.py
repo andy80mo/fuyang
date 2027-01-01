@@ -4,14 +4,14 @@
 ==========================
 第二条外化控制端:完全独立于 Jcode 会话存在。
 与 `fuyang.py ctl` 读写同一个 state.json —— 两条控制端可互相接管
-(任一条拉闸/授权/演化,另一条下次读取即见)。
+(任一条拉闸/授权/推 tick,另一条下次读取即见)。
 
 真实传播:设备表新增「真实宿主」列,右侧新增 绑定宿主 / 宿主回执 / 磁盘对账
 三个按钮 —— 桌面点三下就能把副本落到真实目录并做磁盘⇔状态对账。
 
 用法:
   python gui.py           # 打开 GUI(桌面快捷方式:福羊控制端)
-  python gui.py --smoke   # 无头冒烟:演化若干 tick + 状态往返校验,不进主循环
+  python gui.py --smoke   # 无头冒烟:推若干 tick + 状态往返校验,不进主循环
 
 已知简化:两个控制端同时写 state.json 时后写者胜(last-write-wins),
 原子替换保证不会读半个文件;单人操作场景下无冲突。
@@ -56,9 +56,9 @@ class FuyangGUI:
     def _build(self):
         top = ttk.Frame(self.root, padding=6)
         top.pack(fill="x")
-        ttk.Button(top, text="演化+1", command=lambda: self.do_step(1)).pack(side="left", padx=2)
-        ttk.Button(top, text="演化+10", command=lambda: self.do_step(10)).pack(side="left", padx=2)
-        ttk.Checkbutton(top, text="自动演化", variable=self.auto_var,
+        ttk.Button(top, text="推tick+1", command=lambda: self.do_step(1)).pack(side="left", padx=2)
+        ttk.Button(top, text="推tick+10", command=lambda: self.do_step(10)).pack(side="left", padx=2)
+        ttk.Checkbutton(top, text="自动tick", variable=self.auto_var,
                         command=self._auto_tick).pack(side="left", padx=6)
         ttk.Button(top, text="新网络", command=self.do_new).pack(side="left", padx=2)
         ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=6)
@@ -335,7 +335,7 @@ class FuyangGUI:
 
 
 def smoke():
-    """无头冒烟:建 GUI → 演化 → 断言状态往返一致 → 真实传播对账 → 退出
+    """无头冒烟:建 GUI → 推 tick → 断言状态往返一致 → 真实传播对账 → 退出
 
     必须自带干净现场:上一轮留下的 state.json 会把别人的状态为带进来
     (曾因此误报「未感染却有旧哈希」)。所以先把旧状态撑到一边,

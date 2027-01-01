@@ -1,0 +1,9 @@
+chan                   exit=0  ============================================================
+twin                   exit=0  ============================================================
+demo                   exit=0  ============================================================
+demo_naked             exit=0  ============================================================
+gui_smoke              exit=0  GUI_SMOKE_OK
+failure_evidence       exit=0  FAILURE_EVIDENCE_OK
+live_evidence          exit=0    LIVE_EVIDENCE_OK
+ssh_evidence           exit=0  EVIDENCE_SSH_OK
+ALL_GREEN

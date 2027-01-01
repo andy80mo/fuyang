@@ -63,7 +63,7 @@ python gui.py             # 桌面 GUI 控制端(独立于 Jcode 会话)
   - `ctl new` 开局;`ctl takeover` 接管报告(现状+待办+建议);`ctl status/audit` 只读查看。
   - 其余命令与 play 模式同义:step/auth/renew/spread/passive/carrier/kill/release/dry/cover/shape/fix。
 - **GUI 控制通道**:`python gui.py`(tkinter)。设备表按状态着色,授权/续期/熔断复位/被动接收/载体/传播/修漂移按钮,
-  自动演化,总闸;审计面板可切真相/伪装视图;接管报告弹窗。`--smoke` 无头冒烟(自带干净现场,不继承上一轮 state.json)。
+  自动tick,总闸;审计面板可切真相/伪装视图;接管报告弹窗。`--smoke` 无头冒烟(自带干净现场,不继承上一轮 state.json)。
 - 两通道读写同一 state.json,**可互相接管**(验证过:GUI 推 tick,独立 ctl 进程立即见同一状态)。
 
 ## 真实传播(v0.3.0)
@@ -76,7 +76,7 @@ python fuyang.py ctl bind             # 绑定 <根目录>/<设备名>(根目录
 python fuyang.py ctl bindssh <设备> <user@host> <目录>
                                       # 跨机绑定:宿主在远端机器上,文件经 ssh 落盘
 python fuyang.py ctl unbindssh <设备> # 跨机解绑(远端文件保留)
-python fuyang.py ctl step 3           # 演化:三通道落地会向宿主目录真写 viral_unit.json
+python fuyang.py ctl step 3           # 推 tick:三通道落地会向宿主目录真写 viral_unit.json
 python fuyang.py ctl live             # 待办清单:谁落了副本等回执 + 真实副本(worker)指令模板
 python fuyang.py ctl ack A "真收到"   # 回执:宿主目录真落 ack.json(受控设备心跳命中自动写)
 python fuyang.py ctl verify           # 磁盘⇄状态对账:漂移打印 VERIFY DRIFT + 退出码 1(可进 CI)
@@ -112,7 +112,7 @@ kill / release         总闸
 dry on|off             dry-run
 cover on|off           命名+噪声伪装
 shape on|off           流量形状伪装(成簇突发)
-step [n]               演化 n 个 tick
+step [n]               推 n 个 tick
 status / audit / quit
 加 --unsigned 模拟伪造(未签名)指令,观察被拒绝
 ```

@@ -1009,7 +1009,7 @@ def load_state():
 CTL_HELP = """ctl —— 无会话控制端(状态在 state.json,任何会话/脚本可接管)
   new                        新网络(种子 S 受控)
   status                     全网状态
-  step [n]                   演化 n tick(缺省 1)
+  step [n]                   推 n tick(缺省 1)
   auth <设备> [--unsigned]   授权
   renew <设备>               续 TTL
   spread <设备> <目标…>      传播
@@ -1081,7 +1081,7 @@ def takeover_report(fy: "Fuyang"):
         if not ok or stats.get("pending", 0):
             print("  → python fuyang.py ctl verify / ctl live 看明细")
     print("--- 接管入口 ---")
-    print("  python fuyang.py ctl step 1     # 演化一个 tick")
+    print("  python fuyang.py ctl step 1     # 推一个 tick")
     print("  python fuyang.py ctl audit 20   # 看最近审计")
     print("  python gui.py                   # 或开桌面 GUI 控制端")
 
@@ -1382,7 +1382,7 @@ def channel_demo():
     fy.carrier_move("H")
 
     # 跑几 tick:观察形状伪装下的成簇发射 + 时机抖动 beacon
-    fy.c2.log(fy.tick, "演化 8 tick(观察:事件成簇突发,beacon 相位错开)")
+    fy.c2.log(fy.tick, "推 8 tick(观察:事件成簇突发,beacon 相位错开)")
     for _ in range(8):
         fy.step()
 
@@ -1413,7 +1413,7 @@ HELP = """
   dry on|off           切换 dry-run(只规划不执行)
   cover on|off         切换伪装(对外伪装/对内真实)
   shape on|off         流量形状伪装(事件成簇突发)
-  step [n]             演化 n 个 tick(默认1)
+  step [n]             推 n 个 tick(默认1)
   status               查看全网状态
   audit                查看审计日志
   quit
