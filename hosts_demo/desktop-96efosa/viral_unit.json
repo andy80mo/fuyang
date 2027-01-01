@@ -1,0 +1,15 @@
+{
+  "virus": "FUYANG",
+  "hash": "b58fe4de",
+  "device": "desktop-96efosa",
+  "host": "D:\\jcode\\福羊\\hosts_demo\\desktop-96efosa",
+  "spec": "wangjin807@127.0.0.1:2222",
+  "landed_at": "2027-01-01T12:19:16Z",
+  "from": "engine",
+  "via": "感染:seedhost",
+  "payload": {
+    "payload": "code-guard",
+    "note": "web 层载体(sync.js)已上线 x10;本引擎负责真实宿主层传播"
+  },
+  "ttl_left": 30
+}

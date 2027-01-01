@@ -33,6 +33,9 @@ python fuyang.py --state live\state.json ctl beacon
 
 :: 磁盘⇄状态对账
 python fuyang.py --state live\state.json ctl verify
+
+:: 病毒自传播:单元自探邻居(known_hosts+arp)、真复制、自登记。名单是输出。
+python fuyang.py --state live\state.json ctl infect
 ```
 
 ## 当前拓扑
@@ -72,6 +75,17 @@ ctl beacon                ->  领到 dbab8703,真探 ssh 可达
                           ->  执行 OK (198ms) DESKTOP-96EFOSA / FUYANG_SSH_FINAL
                           ->  C2 已回执 acked
 ```
+
+## 自传播(ctl infect)
+
+名单不是输入,是繁殖出来的输出:`infect` 从带副本的设备出发,在它的宿主上
+读 known_hosts + arp 表找邻居,逐个真探(端口→钥匙),探通的 scp 复制自己、
+回读校验、自登记(带谱系 `infected_from`),新宿主再作下一跳。
+已实测:把设备表清到只剩 seedhost 后跑 `infect`,自探 30+ 邻居,
+端口不通/钥匙未授权的逐个如实报跳过,探通的自复制成 `desktop-96efosa`。
+
+诚实局限:候选来自宿主「记得/看得见」的邻居,不是全网扫描;
+本机 known_hosts 里的高位端口(各种转发)会探出但多数不通,如实报跳过。
 
 ## 尚未做到的(诚实列出)
 
