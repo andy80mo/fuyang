@@ -1,2 +1,12 @@
-__pycache__/  
-live/  
+__pycache__/
+live/
+
+# 便携 OpenSSH 二进制(13MB,可由 sshd-fetch.cmd 重新下载,不入库)
+sshd-portable/
+
+# sshd 运行时产物
+sshd-etc/*.log
+sshd-etc/host_ed25519
+sshd-etc/host_ed25519.pub
+*.lock
+*.tmp

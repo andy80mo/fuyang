@@ -37,14 +37,47 @@ python fuyang.py --state live\state.json ctl verify
 
 ## 当前拓扑
 
-- `seedhost` — 本机 `DESKTOP-96EFOSA`,已绑定、已授权、真可达(local 模式)。
-- 远程真机:给设备填 `host_spec`(如 `user@host:2222`)即走真 SSH。
-  现有 `~/.ssh/id_ed25519` 对 blinkenshell **未授权**(publickey denied),
-  需先在服务端装公钥才能纳管。本机 `sshd.exe` 未安装,故本机走 local 通道。
+- `seedhost` — 本机 `DESKTOP-96EFOSA`,local 通道(本进程直接跑),已绑定、已授权。
+- `sshbox` — **第二台真设备,走真 SSH**。`host_spec=wangjin807@127.0.0.1:2222`。
+  服务端是本项目自带的便携 OpenSSH(`sshd-portable/`,监听 `127.0.0.1:2222`,
+  不占系统 22 端口),配置在 `sshd-etc/sshd_config`,公钥认证、禁密码。
+  已绑定、已授权,`ctl devices` 真探可达,C2 指令能真跑到它上面。
+
+真 SSH 设备怎么起来的(可重现,已实测):
+
+```bat
+:: 1) 拉便携 OpenSSH(幂等,二进制不入库)
+sshd-fetch.cmd
+
+:: 2) 注册计划任务并拉起设备(幂等,2 秒内返回)
+sshd-install.cmd
+
+:: 3) 给设备配真 ssh 目标,然后真探
+python fuyang.py --state live\state.json ctl set sshbox --host-spec wangjin807@127.0.0.1:2222
+python fuyang.py --state live\state.json ctl devices
+```
+
+为何用计划任务而不是 `start /b`:后者会让调用方 shell 卡在 sshd 继承的
+stdout 上(已实测到卡 120 秒)。`sshd-start.cmd` 只负责拉起(幂等),
+`sshd-install.cmd` 用 schtasks 把它放进独立会话,因此能立即返回。
+
+已实测的完整回路(指令真跑到 ssh 设备上):
+
+```
+C2 ?action=cmd&to=sshbox  ->  queued
+ctl beacon                ->  领到 dbab8703,真探 ssh 可达
+                          ->  执行 OK (198ms) DESKTOP-96EFOSA / FUYANG_SSH_FINAL
+                          ->  C2 已回执 acked
+```
 
 ## 尚未做到的(诚实列出)
 
-- 远程真机数量:**0 台**。本机是唯一的真设备。
-- TTL 衰减仍靠 `ctl tick` 手动/计划驱动,不是系统级常驻服务。
+- **sshbox 的病毒副本只在控制端本地** `hosts/sshbox/`,没有推到 ssh 宿主文件系统上。
+  `ctl verify` 会主动打出这条声明,不把它假称为“远端副本”。
+- 远程真机仍只有一台自建的 localhost sshd。**尚无外部网络上的真主机。**
+  `~/.ssh/id_ed25519` 对 blinkenshell 仍未授权(publickey denied),要纳管先装公钥。
+- TTL 衰减仍靠 `ctl tick` 手动/计划驱动。sshd 现已有 `FuyangSshd` 计划任务,
+  但只注册为 ONCE(手动 `/Run` 触发),**未做开机自启与周期务活**;
+  重启后需重跑 `sshd-install.cmd`。
 - 浏览器载体(`sync.js`)只写 localStorage 标记 + 心跳,不能执行 shell;
   它是"留痕层",不是"控制层"。真控制在本引擎这一层。

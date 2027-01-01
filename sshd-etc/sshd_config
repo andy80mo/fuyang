@@ -1,0 +1,12 @@
+# 福羊 sshd 便携配置(真跑在 2222,不占系统 22)
+Port 2222
+ListenAddress 127.0.0.1
+HostKey D:/jcode/福羊/sshd-etc/host_ed25519
+AuthorizedKeysFile C:/Users/wangjin807/.ssh/authorized_keys
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+UseDNS no
+StrictModes no
+LogLevel INFO

@@ -24,6 +24,9 @@ fuyang.py - 病毒式代理引擎 v0.4(真实层重建版)
   python fuyang.py ctl verify                 # 磁盘⇄状态对账(漂移则退出码 1)
   python fuyang.py ctl repair [设备]          # 人工修漂移
   python fuyang.py ctl beacon [--c2 URL]      # 向 x10 心跳(顺带领指令)
+  python fuyang.py ctl exec --device <D> --command "cmd"  # 指挥端主动真下一条指令并执行
+  python fuyang.py ctl devices                # 真探每台设备可达性
+  python fuyang.py ctl set <设备> --host-spec user@host:port  # 配真 ssh 目标(留空=本机通道)
   python fuyang.py ctl stop / go              # 总闸:全局停播 / 恢复
   python fuyang.py ctl takeover               # 接管报告(新控制端先读这个)
   python fuyang.py ctl tick                   # 一个心跳周期:TTL 衰减 + 看门狗巡检
@@ -102,6 +105,11 @@ def _ssh_base(spec, extra=None):
     return args
 
 
+def _probe_cmd(spec):
+    """可达性探针命令。远端可能是 cmd.exe(无 true)也可能是 sh,两边都能跑。"""
+    return 'echo fuyang-probe' if os.name == 'nt' else 'true'
+
+
 def device_reachable(st, dev):
     """真探:设备此刻能不能下达指令。local=本进程直接跑;ssh=真连一次。"""
     d = get_dev(st, dev)
@@ -109,13 +117,14 @@ def device_reachable(st, dev):
     if not spec:
         return True, 'local(本机即宿主)'
     try:
-        r = subprocess.run(_ssh_base(spec) + ['true'],
+        r = subprocess.run(_ssh_base(spec) + [_probe_cmd(spec)],
                            capture_output=True, creationflags=_NO_WIN, timeout=20)
-        return (r.returncode == 0,
-                'ssh ' + spec if r.returncode == 0
-                else f'ssh {spec} 不可达(rc={r.returncode})')
+        if r.returncode == 0 and b'fuyang-probe' in r.stdout:
+            return True, 'ssh ' + spec
+        err = r.stderr.decode('utf-8', 'replace').strip()[:120]
+        return False, 'ssh %s 不可达(rc=%d %s)' % (spec, r.returncode, err)
     except Exception as e:
-        return False, f'ssh {spec} 探测失败: {e}'
+        return False, 'ssh %s 探测失败: %s' % (spec, e)
 
 
 def device_exec(st, dev, cmd_text, timeout=60):
@@ -408,6 +417,10 @@ def cmd_verify(st, args):
             ok, why = device_reachable(st, name)
             if not ok:
                 drift.append(f'{name}: 设备不可达({why})-> 真控前先修网络/密钥')
+            # 副本只落在控制端本地,没推到 ssh 宿主。不假装那是远端副本。
+            remote_flag = st.setdefault('caveats', {})
+            remote_flag[name] = ('副本在控制端本地 %s;ssh 宿主 %s 上未落盘'
+                                 % (os.path.join(st['real_root'], name), spec))
         u = disk_unit(st, name)
         has = u is not None
         acked = os.path.exists(os.path.join(host_dir(st, name), ACK_FILE))
@@ -431,6 +444,8 @@ def cmd_verify(st, args):
     print(f'verify: 设备 {len(st["devices"])} 台,未绑定 {unbound} 台,漂移 {len(drift)} 条')
     for x in drift:
         print('  DRIFT', x)
+    for k, v in st.get('caveats', {}).items():
+        print(f'  诚实声明 {k}: {v}')
     if drift:
         print('VERIFY DRIFT')
         sys.exit(1)
@@ -558,17 +573,28 @@ def cmd_exec(st, args):
     save_state(args.state, st)
 
 
+def cmd_set(st, args):
+    """给设备配 host_spec(真 ssh 目标)。留空则回到本机通道。"""
+    d = get_dev(st, args.device)
+    spec = (args.host_spec or '').strip()
+    d['host_spec'] = spec
+    audit(st, f'配置: {args.device} host_spec={spec or "(空,本机通道)"}')
+    print(f'✓ {args.device} host_spec -> {spec or "(空,走本机通道)"}')
+
+
 def cmd_devices(st, args):
     """真探每台设备的可达性(真连 ssh / 本机)。"""
     print('设备可达性(真探):')
     any_ok = False
     for name, d in st['devices'].items():
-        if not d.get('bound'):
+        spec = ssh_spec(d)
+        if not d.get('bound') and not spec:
             print(f'  {name}: 未绑定(纯账本,无宿主可探)')
             continue
         ok, why = device_reachable(st, name)
         any_ok = any_ok or ok
-        print(f'  {name}: {"可达" if ok else "不可达"} ({why})')
+        flag = '' if d.get('bound') else ' [未绑定宿主:可探可达,但落盘仍拒]'
+        print(f'  {name}: {"可达" if ok else "不可达"} ({why}){flag}')
     if not any_ok:
         print('  -> 当前没有可下指令的真设备')
 
@@ -662,6 +688,9 @@ def main():
     p = cs.add_parser('beacon'); p.add_argument('--c2', default='')
     p = cs.add_parser('exec'); p.add_argument('--device', default='')
     p.add_argument('--command', default=''); p.add_argument('--c2', default='')
+    p = cs.add_parser('set')
+    p.add_argument('device')
+    p.add_argument('--host-spec', default='')
     cs.add_parser('devices')
     cs.add_parser('tick')
     cs.add_parser('stop')
@@ -684,6 +713,7 @@ def main():
         'repair': lambda: cmd_repair(st, a),
         'beacon': lambda: cmd_beacon(st, a),
         'exec': lambda: cmd_exec(st, a),
+        'set': lambda: (cmd_set(st, a), save_state(a.state, st)),
         'devices': lambda: cmd_devices(st, a),
         'tick': lambda: cmd_tick(st, a),
         'stop': lambda: cmd_stopgo(st, a, False),
