@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+fuyang.py - 病毒式代理引擎 v0.4(真实层重建版)
+================================================
+只依赖标准库。对指挥端诚实:状态不许比磁盘乐观。
+
+与旧模拟器的区别:
+  - 旧版 fuyang.py 在 state.json 里"演"一张网络;本版每个动作都真写磁盘
+    (viral_unit.json / ack.json),verify 拿磁盘当锚对账。
+  - 网络层(心跳/命令队列)由 x10 上的 fy/beat.php + sync.js 承担;
+    本引擎是主动传播层的控制面:C2 账本 + 两级授权 + 真实落地 + 看门狗对账。
+
+设计依据:病毒式代理设计.md(第 5/9/10 节)。
+
+用法:
+  python fuyang.py ctl status                 # 全网状态 + 待办
+  python fuyang.py ctl new <设备> [...]       # 登记设备(可带 --neighbors a,b)
+  python fuyang.py ctl bind <设备> [根目录]   # 绑定宿主目录(默认 ./hosts)
+  python fuyang.py ctl authorize <设备>       # 授权:未受控 -> 受控
+  python fuyang.py ctl land <设备>            # 真落一份 viral_unit.json
+  python fuyang.py ctl ack <设备> [备注]      # 写回执 ack.json
+  python fuyang.py ctl spread <设备>          # 受控设备向白名单未感染邻居扩张
+  python fuyang.py ctl verify                 # 磁盘⇄状态对账(漂移则退出码 1)
+  python fuyang.py ctl repair [设备]          # 人工修漂移
+  python fuyang.py ctl beacon [--c2 URL]      # 向 x10 心跳(顺带领指令)
+  python fuyang.py ctl stop / go              # 总闸:全局停播 / 恢复
+  python fuyang.py ctl takeover               # 接管报告(新控制端先读这个)
+  python fuyang.py ctl tick                   # 一个心跳周期:TTL 衰减 + 看门狗巡检
+"""
+import argparse
+import hashlib
+import json
+import os
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+VERSION = 'v0.4-engine'
+VIRUS = 'FUYANG'
+STATE_FILE = 'state.json'
+UNIT_FILE = 'viral_unit.json'
+ACK_FILE = 'ack.json'
+LOCK_AGE = 10          # 锁主超过 10 秒视为陈旧可抢
+DEFAULT_C2 = 'https://andy80mo.x10.network/fy/beat.php'
+MAX_RESURRECTS = 2     # 每台最多自救 2 次,达上限熔断
+
+_SSL = ssl.create_default_context()
+_SSL.check_hostname = False
+_SSL.verify_mode = ssl.CERT_NONE
+
+
+# ---------------------------------------------------------------- 基因组
+
+GENOME = {
+    "payload": "code-guard",
+    "note": "web 层载体(sync.js)已上线 x10;本引擎负责真实宿主层传播",
+}
+
+
+def virus_hash() -> str:
+    blob = json.dumps(GENOME, sort_keys=True, ensure_ascii=False).encode('utf-8')
+    return hashlib.sha256(blob).hexdigest()[:8]
+
+
+# ---------------------------------------------------------------- 状态读写
+
+def now() -> str:
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def audit(st, msg):
+    st.setdefault('audit', []).append({'at': now(), 'msg': msg})
+    st['audit'] = st['audit'][-200:]          # 账本封顶,防爆盘
+
+
+def load_state(path):
+    if os.path.exists(path):
+        with open(path, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    return {
+        'revision': 0, 'version': VERSION,
+        'virus': VIRUS, 'hash': virus_hash(),
+        'kill_switch': False, 'dry_run': True, 'budget': 10,
+        'real_root': os.path.abspath('hosts'),
+        'devices': {}, 'whitelist': {},
+    }
+
+
+def save_state(path, st, stale_warn=False):
+    lock = path + '.lock'
+    # 抢排他锁:锁主崩溃 10 秒后视为陈旧可抢(设计文档·控制端外化)
+    if os.path.exists(lock):
+        try:
+            if time.time() - os.path.getmtime(lock) < LOCK_AGE:
+                raise RuntimeError('另一个控制端正在写状态,稍后再试')
+        except OSError:
+            pass
+    with open(lock, 'w', encoding='utf-8') as f:
+        f.write(str(os.getpid()))
+    try:
+        if stale_warn:
+            audit(st, '并发写警告:基于旧状态覆盖落盘')
+        st['revision'] = st.get('revision', 0) + 1
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+
+
+def get_dev(st, name):
+    d = st['devices'].get(name)
+    if d is None:
+        sys.exit(f'拓扑外设备: {name}(先 ctl new {name})')
+    return d
+
+
+# ---------------------------------------------------------------- 真实层
+
+def host_dir(st, dev):
+    d = get_dev(st, dev)
+    return os.path.join(st['real_root'], dev)
+
+
+def unit_path(st, dev):
+    return os.path.join(host_dir(st, dev), UNIT_FILE)
+
+
+def disk_unit(st, dev):
+    p = unit_path(st, dev)
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return {'__broken__': True}
+
+
+def real_land(st, dev, via='主动推送'):
+    """真写一份 viral_unit.json。写不进就返回 False,状态不动。"""
+    d = get_dev(st, dev)
+    if not d.get('bound'):
+        return 'unbound'
+    hdir = host_dir(st, dev)
+    os.makedirs(hdir, exist_ok=True)
+    unit = {
+        'virus': VIRUS, 'hash': st['hash'],
+        'device': dev, 'host': hdir, 'spec': d.get('host_spec', ''),
+        'landed_at': now(), 'from': st.get('seed', 'engine'), 'via': via,
+        'payload': GENOME, 'ttl_left': d.get('ttl', 30),
+    }
+    try:
+        tmp = os.path.join(hdir, UNIT_FILE + '.tmp')
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(unit, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, os.path.join(hdir, UNIT_FILE))
+        for junk in (ACK_FILE,):
+            p = os.path.join(hdir, junk)
+            if os.path.exists(p):
+                os.remove(p)        # 旧回执作废
+        d['pending_ack'] = True
+        audit(st, f'落地: {dev} via {via}')
+        return True
+    except OSError as e:
+        audit(st, f'落地失败: {dev}: {e} 本次不落地')
+        return False
+
+
+def real_unland(st, dev):
+    d = get_dev(st, dev)
+    ok = True
+    for fn in (UNIT_FILE, ACK_FILE):
+        p = os.path.join(host_dir(st, dev), fn)
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except OSError:
+                ok = False
+    d['pending_ack'] = False
+    d.pop('hash_on_disk', None)
+    audit(st, f'卸载: {dev}' if ok else f'卸载失败: {dev} 磁盘与状态将漂移')
+    return ok
+
+
+def write_ack(st, dev, note):
+    d = get_dev(st, dev)
+    if disk_unit(st, dev) is None:
+        print(f'拒: {dev} 磁盘上无副本,凭空回执不算数')
+        return False
+    ack = {'device': dev, 'host': host_dir(st, dev),
+           'spec': d.get('host_spec', ''), 'hash': st['hash'],
+           'acked_at': now(), 'state': d['status'], 'note': note or ''}
+    p = os.path.join(host_dir(st, dev), ACK_FILE)
+    with open(p, 'w', encoding='utf-8') as f:
+        json.dump(ack, f, ensure_ascii=False, indent=2)
+    d['pending_ack'] = False
+    audit(st, f'回执: {dev} {note or ""}'.strip())
+    return True
+
+
+# ---------------------------------------------------------------- 命令
+
+def cmd_new(st, args):
+    name = args.device
+    if name in st['devices']:
+        print(f'{name} 已登记')
+        return
+    st['devices'][name] = {
+        'status': 'uncontrolled',        # uncontrolled/controlled/cleaned/burned
+        'bound': False, 'host_spec': '',
+        'ttl': args.ttl, 'resurrects': 0,
+        'hash': st['hash'], 'pending_ack': False,
+    }
+    if args.neighbors:
+        st['whitelist'][name] = [x.strip() for x in args.neighbors.split(',') if x.strip()]
+    audit(st, f'登记设备: {name}')
+    print(f'✓ {name} 已登记(未受控,待授权;TTL={args.ttl} tick)')
+
+
+def cmd_bind(st, args):
+    d = get_dev(st, args.device)
+    if args.root:
+        st['real_root'] = os.path.abspath(args.root)
+    hdir = host_dir(st, args.device)
+    os.makedirs(hdir, exist_ok=True)
+    probe = os.path.join(hdir, '.probe')
+    try:
+        with open(probe, 'w') as f:
+            f.write('x')
+        os.remove(probe)
+    except OSError as e:
+        audit(st, f'绑定失败: {args.device}: {e}')
+        sys.exit(f'✗ 宿主不可写: {hdir}({e}),保持纯模拟')
+    d['bound'] = True
+    audit(st, f'绑定: {args.device} -> {hdir}')
+    print(f'✓ 绑定 {args.device} -> {hdir}')
+    if d['status'] in ('controlled', 'uncontrolled'):
+        r = real_land(st, args.device, via='账实对齐')
+        if r is True:
+            print('  (已感染设备真实补落一份)')
+
+
+def cmd_authorize(st, args):
+    if st['kill_switch']:
+        sys.exit('总闸拉着:先 ctl go 再授权')
+    d = get_dev(st, args.device)
+    if d['status'] != 'uncontrolled':
+        sys.exit(f'{args.device} 当前状态 {d["status"]},无需授权')
+    d['status'] = 'controlled'
+    audit(st, f'授权: {args.device} 未受控 -> 受控')
+    print(f'✓ {args.device} 已授权,可在白名单内自治传播')
+
+
+def cmd_land(st, args):
+    r = real_land(st, args.device, via='人工指令')
+    print({'unbound': f'{args.device} 未绑定宿主(纯模拟,无物可落)',
+           True: f'✓ {args.device} 已真落 {unit_path(st, args.device)}'}.get(r, '落盘见审计'))
+
+
+def cmd_ack(st, args):
+    if write_ack(st, args.device, args.note):
+        print(f'✓ {args.device} 回执已写')
+
+
+def cmd_spread(st, args):
+    """受控设备向白名单里的未感染邻居扩张(一机一副本)。"""
+    d = get_dev(st, args.device)
+    if d['status'] != 'controlled':
+        sys.exit(f'{args.device} 未受控,不得传播(先 ctl authorize)')
+    if st['kill_switch']:
+        sys.exit('总闸拉着:全局停播')
+    if args.live:
+        st['dry_run'] = False
+    n_controlled = sum(1 for x in st['devices'].values() if x['status'] == 'controlled')
+    for nb in st['whitelist'].get(args.device, []):
+        nd = st['devices'].get(nb)
+        if nd is None:
+            print(f'  跳过 {nb}:拓扑外')
+            continue
+        if nd['status'] != 'uncontrolled':
+            print(f'  跳过 {nb}:已感染/已清理(一机一副本)')
+            continue
+        if n_controlled >= st['budget']:
+            print(f'  跳过 {nb}:设备数触顶 budget={st["budget"]}')
+            break
+        if st['dry_run']:
+            print(f'  [dry-run] 将向 {nb} 落 1 副本')
+            audit(st, f'传播预览(dry-run): {args.device} -> {nb}')
+            continue
+        r = real_land(st, nb, via=f'主动推送:{args.device}')
+        nd['status'] = 'uncontrolled'      # 落地即未受控待唤醒
+        n_controlled += 0
+        print(f'  {nb}: ' + ('落地,待授权' if r is True else str(r)))
+    save_state(args.state, st)
+
+
+def cmd_verify(st, args):
+    drift, unbound = [], 0
+    for name, d in st['devices'].items():
+        if not d.get('bound'):
+            unbound += 1
+            continue
+        u = disk_unit(st, name)
+        has = u is not None
+        acked = os.path.exists(os.path.join(host_dir(st, name), ACK_FILE))
+        if u and u.get('hash') != st['hash']:
+            drift.append(f'{name}: hash 不符(副本 {u.get("hash")} ≠ {st["hash"]}) -> ctl repair {name}')
+        elif u and u.get('device') != name:
+            drift.append(f'{name}: 串台(副本归属 {u.get("device")}) -> ctl repair {name}')
+        elif d['status'] in ('controlled', 'uncontrolled') and not has:
+            drift.append(f'{name}: 状态称感染,磁盘无 {UNIT_FILE} -> ctl repair {name}')
+        elif has and d['status'] in ('cleaned', 'burned'):
+            drift.append(f'{name}: 状态 {d["status"]} 但磁盘有副本 -> ctl repair {name}')
+        elif has and d.get('pending_ack') is False and not acked:
+            drift.append(f'{name}: 有副本但无 ack.json(回执缺失) -> ctl ack {name}')
+    # 野副本
+    root = st['real_root']
+    if os.path.isdir(root):
+        for sub in sorted(os.listdir(root)):
+            p = os.path.join(root, sub)
+            if os.path.isdir(p) and sub not in st['devices'] and os.path.exists(os.path.join(p, UNIT_FILE)):
+                drift.append(f'{sub}: 野副本(磁盘有、拓扑没有)')
+    print(f'verify: 设备 {len(st["devices"])} 台,未绑定 {unbound} 台,漂移 {len(drift)} 条')
+    for x in drift:
+        print('  DRIFT', x)
+    if drift:
+        print('VERIFY DRIFT')
+        sys.exit(1)
+    print('VERIFY OK')
+
+
+def cmd_repair(st, args):
+    fails = 0
+    targets = [args.device] if args.device else list(st['devices'])
+    for name in targets:
+        d = st['devices'].get(name)
+        if d is None:
+            print(f'拒:拓扑外设备 {name}')
+            fails += 1
+            continue
+        if not d.get('bound'):
+            print(f'{name}: 未绑定,跳过')
+            continue
+        u = disk_unit(st, name)
+        if d['status'] in ('cleaned', 'burned') and u is not None:
+            ok = real_unland(st, name)
+            print(f'{name}: {"已清残留副本" if ok else "FAIL: 删不干净"}')
+            fails += 0 if ok else 1
+        elif u is None and (d['status'] in ('controlled', 'uncontrolled') or d.get('pending_ack')):
+            r = real_land(st, name, via='人工修复')
+            if r is True:
+                print(f'{name}: 已补落')
+            elif r == 'unbound':
+                print(f'{name}: 未绑定,跳过')
+            else:
+                print(f'{name}: FAIL 修不了,verify 仍会是红的')
+                fails += 1
+        else:
+            print(f'{name}: 一致,无需修')
+    save_state(args.state, st)
+    if fails:
+        print(f'REPAIR FAIL x{fails}:修不了的项依旧计作漂移')
+        sys.exit(1)
+    print('REPAIR DONE')
+
+
+def cmd_beacon(st, args):
+    base = args.c2 or DEFAULT_C2
+    q = urllib.parse.urlencode({'action': 'beat', 'from': st.get('seed', 'fuyang-engine'),
+                                'note': f'engine {VERSION} tick'})
+    try:
+        with urllib.request.urlopen(base + '?' + q, timeout=15, context=_SSL) as r:
+            st_json = json.loads(r.read().decode('utf-8'))
+        audit(st, f'beacon: {st_json.get("beats")} beats')
+        print(f'✓ 心跳已报(全网累计 {st_json.get("beats")} 次)')
+        q2 = urllib.parse.urlencode({'action': 'poll'})
+        with urllib.request.urlopen(base + '?' + q2, timeout=15, context=_SSL) as r:
+            poll = json.loads(r.read().decode('utf-8'))
+        cmds = poll.get('commands', [])
+        for c in cmds:
+            audit(st, f'领指令: {c["cmd"]} {c.get("note", "")}')
+            print(f'  领到指令: {c["cmd"]} {c.get("note", "")}')
+        if not cmds:
+            print('  命令队列:空')
+    except Exception as e:
+        print(f'✗ beacon 失败: {e}(引擎状态不变,诚实报告)')
+        audit(st, f'beacon 失败: {e}')
+    save_state(args.state, st)
+
+
+def cmd_tick(st, args):
+    changed = False
+    for name, d in st['devices'].items():
+        if d['status'] == 'burned':
+            continue
+        d['ttl'] = d.get('ttl', 0) - 1
+        if d['ttl'] <= 0:
+            if d['status'] == 'controlled':
+                d['resurrects'] = d.get('resurrects', 0) + 1
+                if d['resurrects'] > MAX_RESURRECTS:
+                    d['status'] = 'burned'
+                    audit(st, f'熔断: {name} 自救 {MAX_RESURRECTS} 次仍到期,待人工')
+                    print(f'{name}: TTL 尽 + 自救超限 -> 熔断(burned),等人工 ctl fix')
+                else:
+                    audit(st, f'看门狗复活: {name}(第 {d["resurrects"]} 次)')
+                    print(f'{name}: TTL 尽,复活(剩 {MAX_RESURRECTS - d["resurrects"]} 次机会)')
+                d['ttl'] = 30
+            else:
+                real_unland(st, name)
+                d['status'] = 'cleaned'
+                changed = True
+                print(f'{name}: TTL 尽,消亡(cleaned)')
+    audit(st, f'tick 巡检完成({len(st["devices"])} 台)')
+    save_state(args.state, st)
+    print(f'✓ tick 完成,revision={st["revision"]}')
+
+
+def cmd_stopgo(st, args, on):
+    st['kill_switch'] = not on
+    audit(st, '总闸拉起:全局停播' if not on else '总闸落下:恢复传播')
+    print('总闸已拉:全局停播,磁盘副本保留' if not on else '恢复传播')
+    save_state(args.state, st)
+
+
+def cmd_status(st, args):
+    print(f'== 福羊引擎 {VERSION} ==  hash={st["hash"]} rev={st["revision"]}')
+    print(f'  总闸: {"拉(停播)" if st["kill_switch"] else "落(可播)"}  dry-run: {st["dry_run"]}')
+    ctr = [n for n, d in st['devices'].items() if d['status'] == 'controlled']
+    unc = [n for n, d in st['devices'].items() if d['status'] == 'uncontrolled']
+    print(f'  受控 {len(ctr)}/{st["budget"]}: {", ".join(ctr) or "无"}')
+    print(f'  待授权: {", ".join(unc) or "无"}')
+    todo = []
+    for n in unc:
+        todo.append(f'  - {n} 待授权 -> ctl authorize {n}')
+    for n, d in st['devices'].items():
+        if d['status'] == 'burned':
+            todo.append(f'  - {n} 已熔断 -> 人工检查后 ctl repair {n}')
+        if d.get('pending_ack') and d.get('bound'):
+            todo.append(f'  - {n} 回执未确认 -> ctl ack {n}')
+    if todo:
+        print('  待办:')
+        print('\n'.join(todo))
+
+
+def cmd_takeover(st, args):
+    print('== 接管报告 ==')
+    cmd_status(st, args)
+    print('建议:1) 先 ctl verify 对账 2) 按上面待办逐台处理 3) 熔断设备人工检查后再放行')
+    print(f'最近审计(末 5 条):')
+    for a in st.get('audit', [])[-5:]:
+        print(f'  [{a["at"]}] {a["msg"]}')
+
+
+# ---------------------------------------------------------------- 入口
+
+def main():
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+    ap = argparse.ArgumentParser(prog='fuyang.py', description='福羊病毒式代理引擎')
+    ap.add_argument('--state', default=STATE_FILE, help='状态文件路径')
+    sub = ap.add_subparsers(dest='group')
+    ctl = sub.add_parser('ctl')
+    cs = ctl.add_subparsers(dest='cmd', required=True)
+
+    p = cs.add_parser('new'); p.add_argument('device'); p.add_argument('--neighbors', default='')
+    p.add_argument('--ttl', type=int, default=30)
+    p = cs.add_parser('bind'); p.add_argument('device'); p.add_argument('root', nargs='?')
+    p = cs.add_parser('authorize'); p.add_argument('device')
+    p = cs.add_parser('land'); p.add_argument('device')
+    p = cs.add_parser('ack'); p.add_argument('device'); p.add_argument('note', nargs='?')
+    p = cs.add_parser('spread'); p.add_argument('device'); p.add_argument('--live', action='store_true')
+    cs.add_parser('verify')
+    p = cs.add_parser('repair'); p.add_argument('device', nargs='?')
+    p = cs.add_parser('beacon'); p.add_argument('--c2', default='')
+    cs.add_parser('tick')
+    cs.add_parser('stop')
+    cs.add_parser('go')
+    cs.add_parser('status')
+    cs.add_parser('takeover')
+
+    a = ap.parse_args()
+    if a.group != 'ctl':
+        ap.print_help()
+        return
+    st = load_state(a.state)
+    handlers = {
+        'new': lambda: (cmd_new(st, a), save_state(a.state, st)), 'bind': lambda: (cmd_bind(st, a), save_state(a.state, st)),
+        'authorize': lambda: (cmd_authorize(st, a), save_state(a.state, st)),
+        'land': lambda: (cmd_land(st, a), save_state(a.state, st)),
+        'ack': lambda: (cmd_ack(st, a), save_state(a.state, st)),
+        'spread': lambda: cmd_spread(st, a),
+        'verify': lambda: cmd_verify(st, a),
+        'repair': lambda: cmd_repair(st, a),
+        'beacon': lambda: cmd_beacon(st, a),
+        'tick': lambda: cmd_tick(st, a),
+        'stop': lambda: cmd_stopgo(st, a, False),
+        'go': lambda: cmd_stopgo(st, a, True),
+        'status': lambda: cmd_status(st, a),
+        'takeover': lambda: cmd_takeover(st, a),
+    }
+    handlers[a.cmd]()
+
+
+if __name__ == '__main__':
+    main()
