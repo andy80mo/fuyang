@@ -475,6 +475,9 @@ class Fuyang:
             self._disk_remove(d, ".probe")
             self.c2.log(self.tick,
                         f"跨机绑定: {name} → {spec}:{d.real}(落地将真写远端文件)")
+            if d.state in (ST_DORMANT, ST_CONTROL) and not self._real_unit_exists(d):
+                if self.real_land(d, "绑定补落", "账实对齐"):
+                    self.c2.log(self.tick, f"真实补落: {name} 补上远端磁盘副本")
             return True
         d.host_spec, d.real = old
         self.c2.log(self.tick,

@@ -6,6 +6,9 @@
 v0.2.1:控制端外化 —— 状态落盘 state.json,技能(`ctl`)与桌面 GUI 两条控制通道可互相接管。
 v0.3.0:真实传播 —— 设备绑真实宿主目录,落地=真写文件,回执=真落 ack.json,`ctl verify` 对账磁盘⇄状态。
 v0.3.3:真 sshd 活体取证 —— 本机 paramiko sshd + 真 ssh.exe 全协议链路取证,修掉断开竞态假失败。
+v0.3.4:首飞真宿主 —— `ctl bindssh` 绑定补落对齐本地 `ctl bind`(已感染设备绑定时账实对齐真写远端副本);
+并已用免注册试用宿主 `railway.new`(ssh-keygen 后 `ssh railway.new`,文件跨连接持久,试用约 1 小时)把设备 S 绑上真机:
+绑定→真写远端 `viral_unit.json`→ssh 回执 `ack.json`→`ctl verify` 全绿。出本机实控数量:1。
 
 ## 运行
 
@@ -41,7 +44,7 @@ python gui.py             # 桌面 GUI 控制端(独立于 Jcode 会话)
 | 孪生互备(双实例租约) | 第3节/阶段D(v0.2) | 每逻辑设备一对同 hash 实例,同一时刻只一个醒(另一个休眠);杀一 → 眠者预约 1~3 tick 抖动夺租;杀一双 → 看门狗兜底;互救限 2 次后熔断待人工。`python fuyang.py twin` 三幕验证 |
 | 控制端外化(两条控制通道) | 阶段E(v0.2.1) | 全网状态+C2 标志+审计落盘 `state.json`;`fuyang.py ctl`(任意会话接管,含 `takeover` 接管报告)与 `gui.py` 桌面控制端互为主备;`ctl fix` = 熔断后的人工仲裁入口 |
 | 真实传播(设备⇄真实宿主目录) | 第10节(v0.3) | 设备绑 `<根目录>/<设备名>`(缺省 `hosts/`);落地真写 `viral_unit.json`(三通道+看门狗复活同一 `real_land()`,原子替换),回执真落 `ack.json`;`ctl bind/bindssh/unbind/ack/verify/repair/live`;写不进/ssh 不通诚实审计不假装;对账漂移退出码 1,`ctl repair` 人工修复 |
-| 跨机宿主(v0.3.2) | 第10节 | 设备宿主可在远端机器:`ctl bindssh <设备> <user@host> <目录>`,落地/回执/对账/修复经 ssh 字节透传,语义与本地完全一致;探不出 ssh 诚实拒绝绑定;`FUYANG_SSH` 可换桩取证 |
+| 跨机宿主(v0.3.2) | 第10节 | 设备宿主可在远端机器:`ctl bindssh <设备> <user@host> <目录>`,落地/回执/对账/修复经 ssh 字节透传,语义与本地完全一致;探不出 ssh 诚实拒绝绑定;绑定时与本地同样做绑定补落(v0.3.4);`FUYANG_SSH` 可换桩取证 |
 
 ## demo 剧本里能看到什么
 
