@@ -33,7 +33,11 @@ import hashlib
 import json
 import os
 import ssl
+import os
 import subprocess
+
+# CREATE_NO_WINDOW: 无控制台宿主下 curl 子进程不闪黑框
+_NO_WIN = 0x08000000 if os.name == 'nt' else 0
 import sys
 import time
 import urllib.parse
@@ -64,7 +68,8 @@ def _fetch_bytes(url):
             return body
     except Exception:
         pass
-    out = subprocess.run(['curl', '-sk', '--max-time', '20', url], capture_output=True)
+    out = subprocess.run(['curl', '-sk', '--max-time', '20', url],
+                         capture_output=True, creationflags=_NO_WIN)
     if out.returncode != 0:
         raise RuntimeError('curl exit %d: %s' % (
             out.returncode, out.stderr.decode('utf-8', 'replace')[:120]))
