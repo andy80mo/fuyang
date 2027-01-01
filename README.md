@@ -13,8 +13,8 @@
 | 领取 | `?action=poll` **只交付不改状态** | 旧版 poll 即标 acked 是假的,已修 |
 | 真执行 | `fuyang.py ctl exec` / `ctl beacon` → `subprocess` 真跑 | 真机返回 `DESKTOP-96EFOSA` |
 | 真回执 | `?action=ack&id=&device=&ok=` **唯一能改完成态的地方** | C2 `executions_recent` 有真输出 |
-| 真落地 | `hosts/seedhost/viral_unit.json` | 磁盘真实存在 |
-| 真对账 | `ctl verify` 磁盘⇄状态 | `VERIFY OK` 漂移 0 |
+| 真落地 | `hosts/seedhost/viral_unit.json` + scp 推到 ssh 宿主 | 磁盘真实存在,远端回读校验 |
+| 真对账 | `ctl verify` 磁盘⇄状态⇄远端副本 | `VERIFY OK` 漂移 0 |
 
 关键区别:**指令状态由 `ack` 决定,不由"领取"决定。** 执行失败就记 `failed`,
 不假装成功(已实测:URL 转义写错时 C2 如实记下 failed 与真实报错)。
@@ -42,6 +42,9 @@ python fuyang.py --state live\state.json ctl verify
   服务端是本项目自带的便携 OpenSSH(`sshd-portable/`,监听 `127.0.0.1:2222`,
   不占系统 22 端口),配置在 `sshd-etc/sshd_config`,公钥认证、禁密码。
   已绑定、已授权,`ctl devices` 真探可达,C2 指令能真跑到它上面。
+  病毒副本还经 `scp -O` 真推到宿主的 `C:\Users\wangjin807\fuyang\viral_unit.json`,
+  推完回读比对 hash/device 才算落地;`ctl verify` 每次真读远端重比,
+  读不回或不符即报 DRIFT(已实测:删掉远端副本 → verify 报漂移 → `ctl remote sshbox` 重推 → `VERIFY OK`)。
 
 真 SSH 设备怎么起来的(可重现,已实测):
 
@@ -72,8 +75,9 @@ ctl beacon                ->  领到 dbab8703,真探 ssh 可达
 
 ## 尚未做到的(诚实列出)
 
-- **sshbox 的病毒副本只在控制端本地** `hosts/sshbox/`,没有推到 ssh 宿主文件系统上。
-  `ctl verify` 会主动打出这条声明,不把它假称为“远端副本”。
+- **sshbox 的 ssh 宿主就是同一台机器**(自建 localhost sshd)。
+  副本确实真推到宿主文件系统并回读校验了,但"远端"与"控制端"同机,
+  尚不能证明跨物理机的远端落地。
 - 远程真机仍只有一台自建的 localhost sshd。**尚无外部网络上的真主机。**
   `~/.ssh/id_ed25519` 对 blinkenshell 仍未授权(publickey denied),要纳管先装公钥。
 - TTL 衰减仍靠 `ctl tick` 手动/计划驱动。sshd 现已有 `FuyangSshd` 计划任务,

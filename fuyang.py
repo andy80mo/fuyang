@@ -150,6 +150,72 @@ def device_exec(st, dev, cmd_text, timeout=60):
         return False, f'执行异常: {e}', int((time.time() - t0) * 1000)
 
 
+def _ssh_run(spec, cmd_text, timeout=25):
+    """在远端真跑一条命令,返回 (ok, 合并输出)。"""
+    r = subprocess.run(_ssh_base(spec) + [cmd_text],
+                       capture_output=True, timeout=timeout, creationflags=_NO_WIN)
+    out = (r.stdout.decode('utf-8', 'replace') +
+           r.stderr.decode('utf-8', 'replace')).strip()
+    return r.returncode == 0, out
+
+
+def _scp_push(spec, local, remote_path, timeout=40):
+    """scp 把本地文件真推到 ssh 宿主。-O 走传统 scp 协议:
+    Win32-OpenSSH 的 sftp 需要 sshd_config 里有 Subsystem sftp 行,否则 Connection closed;
+    -O 直接走 shell,不依赖该配置。注意 scp 用大写 -P 指端口。"""
+    user, _, rest = spec.partition('@')
+    host, _, port = rest.partition(':')
+    args = ['scp', '-O', '-q', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
+            '-o', 'StrictHostKeyChecking=accept-new']
+    if port:
+        args += ['-P', port]
+    if os.path.exists(LOCAL_KEY):
+        args += ['-i', LOCAL_KEY]
+    args += [local, f'{user}@{host}:{remote_path}']
+    r = subprocess.run(args, capture_output=True, timeout=timeout,
+                       creationflags=_NO_WIN)
+    out = (r.stdout.decode('utf-8', 'replace') +
+           r.stderr.decode('utf-8', 'replace')).strip()
+    return r.returncode == 0, out
+
+
+def remote_land(st, dev):
+    """把副本真推到 ssh 宿主文件系统,并回读校验。返回 (ok, 说明)。
+    不信任 scp 的返回码:推完真读回来比 hash/device 才算落地。"""
+    d = get_dev(st, dev)
+    spec = ssh_spec(d)
+    if not spec:
+        return None, '无 host_spec,本机通道即宿主(无需推)'
+    ok, home = _ssh_run(spec, 'echo %USERPROFILE%')
+    if not ok or not home:
+        return False, f'探不到远端家目录: {home[:120]}'
+    rdir = home.splitlines()[-1].strip().rstrip('/\\') + '\\fuyang'
+    ok, out = _ssh_run(spec, f'if not exist "{rdir}" mkdir "{rdir}"')
+    if not ok:
+        return False, f'远端建目录失败: {out[:160]}'
+    lp = unit_path(st, dev)
+    if not os.path.exists(lp):
+        return False, f'本地无副本可推(先 ctl land {dev})'
+    rfile = rdir + '\\' + UNIT_FILE
+    ok, out = _scp_push(spec, lp, rfile)
+    if not ok:
+        return False, f'scp 推送失败: {out[:200]}'
+    ok, content = _ssh_run(spec, f'type "{rfile}"')
+    if not ok:
+        return False, f'推送后回读失败: {content[:160]}'
+    try:
+        got = json.loads(content)
+    except json.JSONDecodeError as e:
+        return False, f'回读内容不是 JSON: {e}'
+    if got.get('hash') != st['hash'] or got.get('device') != dev:
+        return False, ('回读不符: hash=%s device=%s' %
+                       (got.get('hash'), got.get('device')))
+    d['remote'] = {'path': rfile, 'hash': got['hash'],
+                   'verified_at': now(), 'spec': spec}
+    audit(st, f'远端落地+回读校验通过: {dev} -> {rfile}')
+    return True, rfile
+
+
 def c2_post(base, params):
     """向 C2 发一个带参 GET(用于 ack)。返回解析后的 dict 或抛异常。"""
     return json.loads(_fetch_bytes(base + '?' + urllib.parse.urlencode(params)).decode('utf-8'))
@@ -367,6 +433,23 @@ def cmd_land(st, args):
     r = real_land(st, args.device, via='人工指令')
     print({'unbound': f'{args.device} 未绑定宿主(纯模拟,无物可落)',
            True: f'✓ {args.device} 已真落 {unit_path(st, args.device)}'}.get(r, '落盘见审计'))
+    if r is True:
+        cmd_remote(st, args)
+
+
+def cmd_remote(st, args):
+    """把副本真推到 ssh 宿主文件系统,并回读校验。"""
+    d = get_dev(st, args.device)
+    if not d.get('bound'):
+        print(f'{args.device}: 未绑定,跳过')
+        return
+    ok, why = remote_land(st, args.device)
+    if ok is None:
+        print(f'  {args.device}: {why}')
+    elif ok:
+        print(f'  ✓ {args.device} 远端已真落地并回读校验: {why}')
+    else:
+        print(f'  ✗ {args.device} 远端落地失败: {why}')
 
 
 def cmd_ack(st, args):
@@ -408,6 +491,7 @@ def cmd_spread(st, args):
 
 def cmd_verify(st, args):
     drift, unbound = [], 0
+    caveats = st.setdefault('caveats', {})
     for name, d in st['devices'].items():
         if not d.get('bound'):
             unbound += 1
@@ -417,9 +501,26 @@ def cmd_verify(st, args):
             ok, why = device_reachable(st, name)
             if not ok:
                 drift.append(f'{name}: 设备不可达({why})-> 真控前先修网络/密钥')
-            # 副本只落在控制端本地,没推到 ssh 宿主。不假装那是远端副本。
-            remote_flag = st.setdefault('caveats', {})
-            remote_flag[name] = ('副本在控制端本地 %s;ssh 宿主 %s 上未落盘'
+            # 远端副本:不拿推送时的缓存当证据,每次真读回来重比。
+            rem = d.get('remote')
+            if rem:
+                ok2, content = _ssh_run(spec, f'type "{rem["path"]}"')
+                if not ok2:
+                    drift.append(f'{name}: 远端副本读不回({rem["path"]}) -> ctl remote {name}')
+                else:
+                    try:
+                        got = json.loads(content)
+                    except json.JSONDecodeError:
+                        got = {}
+                    if got.get('hash') != st['hash'] or got.get('device') != name:
+                        drift.append(
+                            f'{name}: 远端副本不符(hash={got.get("hash")} '
+                            f'device={got.get("device")}) -> ctl remote {name}')
+                    else:
+                        rem['verified_at'] = now()
+                        caveats.pop(name, None)
+            else:
+                caveats[name] = ('副本只在控制端本地 %s;ssh 宿主 %s 上未落盘'
                                  % (os.path.join(st['real_root'], name), spec))
         u = disk_unit(st, name)
         has = u is not None
@@ -444,7 +545,7 @@ def cmd_verify(st, args):
     print(f'verify: 设备 {len(st["devices"])} 台,未绑定 {unbound} 台,漂移 {len(drift)} 条')
     for x in drift:
         print('  DRIFT', x)
-    for k, v in st.get('caveats', {}).items():
+    for k, v in caveats.items():
         print(f'  诚实声明 {k}: {v}')
     if drift:
         print('VERIFY DRIFT')
@@ -682,6 +783,7 @@ def main():
     p = cs.add_parser('authorize'); p.add_argument('device')
     p = cs.add_parser('land'); p.add_argument('device')
     p = cs.add_parser('ack'); p.add_argument('device'); p.add_argument('note', nargs='?')
+    p = cs.add_parser('remote'); p.add_argument('device')
     p = cs.add_parser('spread'); p.add_argument('device'); p.add_argument('--live', action='store_true')
     cs.add_parser('verify')
     p = cs.add_parser('repair'); p.add_argument('device', nargs='?')
@@ -708,6 +810,7 @@ def main():
         'authorize': lambda: (cmd_authorize(st, a), save_state(a.state, st)),
         'land': lambda: (cmd_land(st, a), save_state(a.state, st)),
         'ack': lambda: (cmd_ack(st, a), save_state(a.state, st)),
+        'remote': lambda: (cmd_remote(st, a), save_state(a.state, st)),
         'spread': lambda: cmd_spread(st, a),
         'verify': lambda: cmd_verify(st, a),
         'repair': lambda: cmd_repair(st, a),

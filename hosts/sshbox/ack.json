@@ -1,9 +1,0 @@
-{
-  "device": "sshbox",
-  "host": "D:\\jcode\\福羊\\hosts\\sshbox",
-  "spec": "wangjin807@127.0.0.1:2222",
-  "hash": "b58fe4de",
-  "acked_at": "2027-01-01T11:27:01Z",
-  "state": "controlled",
-  "note": "real-ssh-device-verified"
-}
