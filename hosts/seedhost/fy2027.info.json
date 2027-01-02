@@ -1,0 +1,26 @@
+{
+  "device": "seedhost",
+  "host": "D:\\jcode\\福羊\\hosts\\seedhost",
+  "collected_at": "2027-01-02T04:06:52Z",
+  "hostname": "DESKTOP-96EFOSA",
+  "os": "Windows 11",
+  "platform": "Windows-11-10.0.26100-SP0",
+  "python": "3.14.3",
+  "cpu_count": 16,
+  "disk": {
+    "total_gb": 476.9,
+    "free_gb": 232.8
+  },
+  "ip": "172.16.0.2",
+  "public_ip": "64.98.50.100",
+  "fuyang": {
+    "hash": "b58fe4de",
+    "device": "seedhost",
+    "neighbors": [
+      "sshbox"
+    ],
+    "ttl_left": 26,
+    "lock_held": true,
+    "exec_ids": 0
+  }
+}

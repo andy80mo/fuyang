@@ -1,0 +1,35 @@
+{
+  "virus": "FUYANG",
+  "hash": "b58fe4de",
+  "device": "sshbox",
+  "host": "D:\\jcode\\福羊\\hosts\\sshbox",
+  "spec": "wangjin807@127.0.0.1:2222",
+  "landed_at": "2027-01-02T04:07:12Z",
+  "from": "engine",
+  "via": "邻机自播:seedhost",
+  "payload": {
+    "payload": "code-guard",
+    "note": "web 层载体(sync.js)已上线 x10;本引擎负责真实宿主层传播",
+    "boot": {
+      "entry": "fy2027_boot.py",
+      "copies": 2,
+      "max_active": 1,
+      "rescue": [
+        "standby",
+        "neighbor"
+      ]
+    }
+  },
+  "ttl_left": 26,
+  "neighbors": [
+    "sshbox"
+  ],
+  "peer_specs": {
+    "seedhost": "",
+    "sshbox": "wangjin807@127.0.0.1:2222"
+  },
+  "peer_dirs": {
+    "seedhost": "D:\\jcode\\福羊\\hosts\\seedhost",
+    "sshbox": "D:\\jcode\\福羊\\hosts\\sshbox"
+  }
+}
